@@ -1,0 +1,74 @@
+from datetime import UTC, datetime
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import URL, Engine, Text, TypeDecorator, event
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.orm import DeclarativeBase
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+class UTCText(TypeDecorator[datetime]):
+    """沿用 IMAP 适配器的无时区 UTC 约定，按固定精度写入 SQLite。"""
+    impl = Text
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if value.tzinfo is not None:
+            value = value.astimezone(UTC).replace(tzinfo=None)
+        return value.isoformat(sep=" ", timespec="microseconds")
+
+    def process_result_value(self, value, dialect):
+        return datetime.fromisoformat(value) if value is not None else None
+
+
+def configure_sqlite(engine: Engine, *, migrating: bool = False) -> None:
+    @event.listens_for(engine, "connect")
+    def configure(connection, _):
+        # 由 SQLAlchemy 显式开始事务，确保 DDL 和查询也受事务保护。
+        connection.isolation_level = None
+        cursor = connection.cursor()
+        try:
+            cursor.execute("PRAGMA foreign_keys = ON")
+            cursor.execute("PRAGMA foreign_keys")
+            if cursor.fetchone() != (1,):
+                raise RuntimeError("SQLite 外键未启用")
+            cursor.execute("PRAGMA busy_timeout = 5000")
+            # WAL 持久保存在库中。启动迁移前设置，业务连接只检查，避免重复切换。
+            cursor.execute("PRAGMA journal_mode = WAL" if migrating else "PRAGMA journal_mode")
+            if cursor.fetchone() != ("wal",):
+                raise RuntimeError("SQLite 未启用 WAL，请检查数据库目录是否可写并支持共享内存")
+        finally:
+            cursor.close()
+
+    @event.listens_for(engine, "begin")
+    def begin(connection):
+        immediate = migrating or connection.get_execution_options().get("immediate")
+        connection.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
+
+
+def create_engine(path: Path) -> AsyncEngine:
+    engine = create_async_engine(URL.create("sqlite+aiosqlite", database=str(path)),
+                                 hide_parameters=True)
+    configure_sqlite(engine.sync_engine)
+    return engine
+
+
+def migration_config(path: Path) -> Config:
+    config = Config(str(Path(__file__).resolve().parents[3] / "alembic.ini"))
+    config.attributes["database_path"] = path
+    return config
+
+
+def upgrade_database(path: Path) -> None:
+    command.upgrade(migration_config(path), "head")
