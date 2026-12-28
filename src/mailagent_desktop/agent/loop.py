@@ -63,12 +63,14 @@ async def _invoke(agent, call):
     try:
         if call.function.name not in agent.names:
             raise ToolError("未知工具，请使用已提供的工具")
+        decision = await agent.hooks.run_pre_tool(call)
+        if decision.action == "deny":
+            raise ToolError(decision.reason or "当前工具调用被拦截")
         result = await agent.execute(call)
     except ToolError as exc:
         result = exc
     await agent.checkpoint()
-    if agent.check_access:
-        await agent.check_access()
+    await agent.hooks.verify_access()
     return result
 
 
@@ -76,8 +78,7 @@ async def _fetch(agent, calls):
     # 同一组只做一次派发前复核。每个数据库查询仍在自己的读快照内核验授权，
     # 完成时各自实时复核，不能等整组返回才发现撤权。
     await agent.checkpoint()
-    if agent.check_access:
-        await agent.check_access()
+    await agent.hooks.verify_access()
     if len(calls) == 1:
         return [await _invoke(agent, calls[0])]
     tasks = [asyncio.create_task(_invoke(agent, call)) for call in calls]
@@ -105,9 +106,9 @@ async def _execute_group(agent: "Agent", calls, batch):
         results = await _fetch(agent, calls)
         for call, result in zip(calls, results, strict=True):
             await agent.checkpoint()
-            if len(calls) > 1 and agent.check_access:
+            if len(calls) > 1:
                 # 较早完成的结果可能等过慢查询，展示前再次复核。
-                await agent.check_access()
+                await agent.hooks.verify_access()
                 await agent.checkpoint()
             try:
                 if isinstance(result, ToolError):
@@ -120,6 +121,8 @@ async def _execute_group(agent: "Agent", calls, batch):
             except ToolError as exc:
                 result = ToolResult(f"工具调用失败，{exc}", {})
                 status = "error"
+            if call.function.name in agent.names:
+                await agent.hooks.run_post_tool(call, result, status)
             tool_msg = result.as_message(call.id)
             sources = result.details.get("sources") if isinstance(result.details, dict) else None
             email_ids = sorted({s.email_id for s in sources.values() if hasattr(s, "email_id")}) if isinstance(sources, dict) else []
@@ -152,6 +155,7 @@ async def _run(agent: "Agent") -> Answer:
     skipped = 0
     truncated = False
     draft = None
+    revision_accept = None
     for turn in range(1, MAX_TURNS + 1):
         await agent.checkpoint()
         closing = draft is not None or truncated or turn == MAX_TURNS or agent.tool_count >= MAX_TOOLS
@@ -213,8 +217,7 @@ async def _run(agent: "Agent") -> Answer:
                                                     max_tokens=OUTPUT_TOKENS, **options)
             except ModelError as exc:
                 if draft is not None:
-                    if agent.check_access:
-                        await agent.check_access()
+                    await agent.hooks.verify_access()
                     agent.turn_items.append({
                         "payload": {"role": "assistant", "content": draft},
                         "role": "assistant",
@@ -227,21 +230,20 @@ async def _run(agent: "Agent") -> Answer:
                 if exc.code != "truncated" or closing or not agent.tool_count:
                     raise
                 # 只使用已完整返回的工具结果，不解析截断的调用，不重发原请求。
-                if agent.check_access:
-                    await agent.check_access()
+                await agent.hooks.verify_access()
                 truncated = True
                 continue
             usage = read_usage(getattr(completion, "usage", None))
             if usage is not None:
                 agent.last_prompt_tokens = usage.input
             await agent.checkpoint()
-            if agent.check_access:
-                await agent.check_access()
+            await agent.hooks.verify_access()
             reply = completion.choices[0].message
             calls = reply.tool_calls or []
             if draft is not None:
                 candidate = (reply.content or "").strip()
-                if not calls and candidate and agent.accept_revision(draft, candidate):
+                if (not calls and candidate
+                        and (revision_accept is None or revision_accept(draft, candidate))):
                     draft = candidate
                 agent.turn_items.append({
                     "payload": {"role": "assistant", "content": draft},
@@ -262,14 +264,15 @@ async def _run(agent: "Agent") -> Answer:
                     raise BudgetExceeded("收尾未生成有效回答")
                 if closing and agent.on_delta:
                     await agent.on_delta(text)
-                if agent.review and agent.accept_revision and turn < MAX_TURNS:
-                    note = agent.review(text)
-                    if note:
-                        revision_note = {"role": "user", "content": note}
+                if turn < MAX_TURNS:
+                    decision = await agent.hooks.run_stop(text, stop_hook_active=False)
+                    if decision.action == "block" and decision.reason:
+                        revision_note = {"role": "user", "content": decision.reason}
                         previous = {"role": "assistant", "content": text}
                         # 修正不裁剪证据、不执行工具，只占剩下的一个主模型轮次。
                         if context.request_size([*agent.messages, previous, revision_note], None) <= context.INPUT_BYTES:
                             draft = text
+                            revision_accept = decision.accept
                             agent.messages.append(previous)
                             agent.seq_by_index.append(None)
                             continue

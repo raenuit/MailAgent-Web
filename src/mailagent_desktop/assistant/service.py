@@ -19,9 +19,10 @@ from mailagent_desktop.memory.retrieval import load_snapshot
 from mailagent_desktop.skills import SkillRegistry
 
 from .chat import ChatRun
-from .citations import CitationParser, finalize, review, accept_revision
+from .citations import CitationParser, finalize
 from .context_manager import ContextManager, assemble_messages, build_static_system, build_turn_ephemeral
 from .history import HistoryScope
+from .hooks import build_mail_hooks
 from .prompts import INLINE_SYSTEM
 from . import batch_writing, conversation
 from .prompts import MAIL_SYSTEM, WRITING_SYSTEM, summary_messages
@@ -204,38 +205,18 @@ async def ask_mail(sessions, selected_ids: Iterable[int], question: str, *,
 
             async def execute(call):
                 if call.function.name == "calculate":
-                    if writing or batch:
-                        raise ToolError("当前模式不支持计算工具")
                     return calculate.calculate(call.function.arguments)
                 if call.function.name in ("list_conversations", "search_history", "read_history"):
-                    if not (follow and not writing and conv_index):
-                        raise ToolError("当前模式无法查询历史会话")
                     handler = getattr(conv_index, call.function.name)
                     return await handler(sessions, scope, follow, call.function.arguments)
                 if call.function.name == "load_skill":
-                    result = skill_session.load(call.function.arguments)
-                    if run and result.retain_batch:
-                        run.pending_activity = dict(kind="skill", name=skill_session.active.metadata.name)
-                    return result
+                    return skill_session.load(call.function.arguments)
                 if drafts and call.function.name in ("read_draft", "save_draft"):
-                    result = await drafts.execute(call.function.name, call.function.arguments, agent.turn)
-                    if run and "draft_id" in result.details:
-                        await scope.check_access()
-                        run.record_draft(**result.details)
-                    return result
-                if call.function.name != "analyze_emails" and not (
-                        drafts and call.function.name in load_skill.BASE_MAIL_TOOLS):
-                    skill_session.check_tool(call.function.name)
+                    return await drafts.execute(call.function.name, call.function.arguments, agent.turn)
                 if batch:
                     return await batch.execute(call, agent.turn)
                 if writer and call.function.name in ("read_draft", "save_draft"):
-                    result = await writer.execute(call.function.name, call.function.arguments, agent.turn)
-                    if run and writer.saved:
-                        await scope.check_access()
-                        run.draft_saved = True
-                        run.drafts[1] = writer.saved.id
-                        run.emit("draft_saved", draft_id=writer.saved.id, version=writer.saved.version)
-                    return result
+                    return await writer.execute(call.function.name, call.function.arguments, agent.turn)
                 if call.function.name == "analyze_emails":
                     budget = tool_content_budget(agent.messages, agent.tools,
                                                  protected=agent.protected_batches)
@@ -250,19 +231,24 @@ async def ask_mail(sessions, selected_ids: Iterable[int], question: str, *,
                     if call.function.name == "search_mail":
                         budget = tool_content_budget(agent.messages, agent.tools,
                                                      protected=agent.protected_batches)
-                    result = render(budget)
-                    if writer and call.function.name == "read_mail":
-                        writer.mail_turn = agent.turn
-                    if run:
-                        run.pending_activity = result.details.get("activity")
-                    return result
+                    return render(budget)
 
                 return PreparedRead(finish)
 
-            agent = Agent(client, tools, execute, check_access=scope.check_access,
+            hooks = build_mail_hooks(
+                scope=scope,
+                skill_session=skill_session,
+                run=run,
+                writer=writer,
+                drafts=drafts,
+                batch=batch,
+                follow=follow,
+                writing=writing,
+                conv_index=conv_index,
+                turn_provider=lambda: agent.turn,
+            )
+            agent = Agent(client, tools, execute, hooks=hooks,
                           parallel_reads=not writing,
-                          review=None if batch else lambda text: review(text, scope),
-                          accept_revision=lambda old, new: accept_revision(old, new, scope),
                           on_delta=publish if run else None)
             if run:
                 run.agent = agent

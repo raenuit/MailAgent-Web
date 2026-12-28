@@ -85,8 +85,9 @@ async def test_stop_drains_siblings_and_skips_queued_reads_and_write(stop):
         finally:
             closed.add(call.id)
 
+    from mailagent_desktop.agent.hooks import HookRegistry
     client = MockModelClient(reply(*["read_mail"] * (MAX_PARALLEL_READS + 1), "save_draft"))
-    agent = Agent(client, SPECS, execute, check_access=check)
+    agent = Agent(client, SPECS, execute, hooks=HookRegistry(check_access=check))
     agent.subscribe(events.append)
     async with asyncio.timeout(5):
         task = asyncio.create_task(agent.run(MESSAGES))
@@ -227,8 +228,9 @@ async def test_recheck_before_publishing_waiting_result():
     async def execute(call):
         return PreparedRead(lambda: finish(call))
 
+    from mailagent_desktop.agent.hooks import HookRegistry
     client = MockModelClient(reply("search_mail", "read_mail", "save_draft"))
-    agent = Agent(client, SPECS, execute, check_access=check)
+    agent = Agent(client, SPECS, execute, hooks=HookRegistry(check_access=check))
     with pytest.raises(PermissionError):
         await agent.run(MESSAGES)
     assert published == ["c0"] and agent.tool_count == 2 and len(client.requests) == 1

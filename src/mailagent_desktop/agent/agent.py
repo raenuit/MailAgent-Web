@@ -8,6 +8,7 @@ from openai.types.chat import ChatCompletionMessageParam, ChatCompletionMessageT
 from mailagent_desktop.llm.client import DeltaHandler, ModelClient
 
 from .events import AgentEvent, Listener
+from .hooks import HookRegistry
 from .loop import Answer, run_loop
 from .tools import PreparedRead, ToolResult
 
@@ -16,16 +17,12 @@ class Agent:
     def __init__(self, model: ModelClient, tools: list[ChatCompletionToolParam],
                  execute: Callable[[ChatCompletionMessageToolCall], Awaitable[ToolResult | PreparedRead]], *,
                  parallel_reads: bool = True,
-                 review: Callable[[str], str | None] | None = None,
-                 accept_revision: Callable[[str, str], bool] | None = None,
-                 on_delta: DeltaHandler | None = None,
-                 check_access: Callable[[], Awaitable[None]] | None = None):
+                 hooks: HookRegistry | None = None,
+                 on_delta: DeltaHandler | None = None):
         self._task: asyncio.Task | None = None
         self._cancelled = False
-        self.review = review
-        self.accept_revision = accept_revision
+        self.hooks = hooks if hooks is not None else HookRegistry()
         self.on_delta = on_delta
-        self.check_access = check_access
         self.model = model
         self.tools = deepcopy(tools)
         self.names = {tool["function"]["name"] for tool in tools}
