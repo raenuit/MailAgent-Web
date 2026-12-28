@@ -490,7 +490,8 @@ async def seed_eval(path: Path = EVAL_DB, *, endpoint=PRACTICE_ENDPOINT, model="
         truth["email_ids"] = email_ids
         truth["conversations"] = conv_info
         truth["style_sample_count"] = 2
-        GROUND_TRUTH_PATH.write_text(json.dumps(truth, ensure_ascii=False, indent=2), encoding="utf-8")
+        truth_path = GROUND_TRUTH_PATH if path.resolve() == EVAL_DB.resolve() else (path.parent / "ground_truth.json")
+        truth_path.write_text(json.dumps(truth, ensure_ascii=False, indent=2), encoding="utf-8")
     finally:
         await engine.dispose()
 

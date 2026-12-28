@@ -41,7 +41,7 @@ async def test_skill_is_lazy_and_injected_once(inbox):
     assert dict(events)["done"] == dict(text="完成", requests=4, tools=3)
     first = requests[0]
     assert all(r["tools"] == first["tools"] for r in requests)
-    assert names(first) == {"load_skill", "search_mail", "read_mail", "analyze_emails", "read_draft", "save_draft"}
+    assert names(first) == {"load_skill", "search_mail", "read_mail", "analyze_emails", "read_draft", "save_draft", "calculate"}
     system = first["messages"][0]["content"]
     assert NAME in system and skill.metadata.description in system
     assert "allowed_tools" not in system and skill.body not in system

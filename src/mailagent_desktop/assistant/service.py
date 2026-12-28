@@ -27,7 +27,7 @@ from . import batch_writing, conversation
 from .prompts import MAIL_SYSTEM, WRITING_SYSTEM, summary_messages
 from .settings import authorized_client
 from .summaries import compact_context, schedule_prewarm
-from .tools import analyze_emails, chat_drafts, history_index, load_skill
+from .tools import analyze_emails, calculate, chat_drafts, history_index, load_skill
 from .tools import READ_ONLY_TOOLS, MailSource, mail_tools
 from .tools.writing import SPECS, WritingError, WritingRequest, WritingSession
 
@@ -127,6 +127,8 @@ async def ask_mail(sessions, selected_ids: Iterable[int], question: str, *,
                 # 会话期间工具清单保持固定不变，保证静态前缀缓存稳定。
                 conv_index = history_index.ConversationIndex()
                 tools = [*tools, *history_index.SPECS]
+            if not writing and not batch:
+                tools = [*tools, calculate.SPEC]
             loaded = None
             snapshot = None
             if follow:
@@ -201,6 +203,10 @@ async def ask_mail(sessions, selected_ids: Iterable[int], question: str, *,
                         run.emit("citation")
 
             async def execute(call):
+                if call.function.name == "calculate":
+                    if writing or batch:
+                        raise ToolError("当前模式不支持计算工具")
+                    return calculate.calculate(call.function.arguments)
                 if call.function.name in ("list_conversations", "search_history", "read_history"):
                     if not (follow and not writing and conv_index):
                         raise ToolError("当前模式无法查询历史会话")
