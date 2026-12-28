@@ -25,6 +25,11 @@ def _card_number(match: re.Match) -> bool:
     return total % 10 == 0
 
 
+def contains_credential(text: str) -> bool:
+    """检测带值的凭据、私钥或通过 Luhn 校验的银行卡号（不含拒记指令）。"""
+    return bool(_CREDENTIAL.search(text)
+                or any(_card_number(m) for m in _CARD.finditer(text)))
+
+
 def eligible(question: str) -> bool:
-    return not (_OPT_OUT.search(question) or _CREDENTIAL.search(question)
-                or any(_card_number(m) for m in _CARD.finditer(question)))
+    return not (_OPT_OUT.search(question) or contains_credential(question))

@@ -235,6 +235,26 @@ async def ask_mail(sessions, selected_ids: Iterable[int], question: str, *,
 
                 return PreparedRead(finish)
 
+            prior_read_refs = frozenset()
+            if loaded is not None:
+                found = set()
+                for msg in loaded.messages:
+                    if msg.get("role") != "tool":
+                        continue
+                    content = msg.get("content") or ""
+                    if not content.startswith("{"):
+                        continue
+                    try:
+                        data = json.loads(content)
+                    except (ValueError, TypeError):
+                        continue
+                    if (isinstance(data, dict)
+                            and "body_status" in data
+                            and isinstance(data.get("ref"), str)
+                            and isinstance(data.get("body"), str)
+                            and data["body"].strip()):
+                        found.add(data["ref"])
+                prior_read_refs = frozenset(found)
             hooks = build_mail_hooks(
                 scope=scope,
                 skill_session=skill_session,
@@ -245,6 +265,7 @@ async def ask_mail(sessions, selected_ids: Iterable[int], question: str, *,
                 follow=follow,
                 writing=writing,
                 conv_index=conv_index,
+                prior_read_refs=prior_read_refs,
                 turn_provider=lambda: agent.turn,
             )
             agent = Agent(client, tools, execute, hooks=hooks,
