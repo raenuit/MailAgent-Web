@@ -18,8 +18,8 @@ class CitationParser:
 
     def feed(self, text: str) -> list[str | int]:
         # 历史追问时模型偶尔会原样抄出内部 ref。分块时最多暂存 16 个字符。
-        text = re.sub(r"[MSP][0-9a-fA-F]{16}", "[[0]]", self.ref_tail + text)
-        tail = re.search(r"[MSP][0-9a-fA-F]{0,15}\Z", text)
+        text = re.sub(r"[MSDPA][0-9a-fA-F]{16}", "[[0]]", self.ref_tail + text)
+        tail = re.search(r"[MSDPA][0-9a-fA-F]{0,15}\Z", text)
         self.ref_tail = tail[0] if tail else ""
         return self._consume(text[:tail.start()] if tail else text)
 
