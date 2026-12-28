@@ -53,7 +53,7 @@ class SkillSession:
     def check_tool(self, name: str) -> None:
         if self.active is None:
             if name not in BASE_MAIL_TOOLS:
-                raise ToolError("该专项工具需要先用 load_skill 加载允许它的技能")
+                raise ToolError("本次新提问尚未激活该专项工具，请先用 load_skill 重新加载允许它的技能后再重试（历史已加载的技能不跨提问生效）")
             return
         if not any(name in skill.metadata.allowed_tools for skill in self.loaded.values()):
             raise ToolError("当前技能不允许使用该邮件工具")

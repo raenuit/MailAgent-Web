@@ -103,6 +103,8 @@ async def test_empty_registry_and_direct_search(inbox):
                                   '{"name":"interview-search","path":"secret"}'])
 def test_bad_args_do_not_activate(bad):
     session = SkillSession(load_builtin_skills())
+    with pytest.raises(ToolError, match="不跨提问生效"):
+        session.check_tool("analyze_emails")
     with pytest.raises(ToolError) as exc:
         session.load(bad)
     assert session.active is None and "secret" not in str(exc.value)
