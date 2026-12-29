@@ -8,17 +8,23 @@ from openai.types.chat import ChatCompletion
 from mailagent_desktop.agent.tools import ToolError
 from mailagent_desktop.assistant.mcp_client import (
     ALWAYS_BLOCKED_TOOLS,
+    CALL_TOOL_NAME,
+    CALL_TOOL_SPEC,
     DELETE_TOOLS,
     DEFAULT_LOCAL_SERVER_EXE,
+    DESCRIBE_TOOL_NAME,
+    DESCRIBE_TOOL_SPEC,
     MCPServerConfig,
     MCPToolBridge,
     SAFE_TOOLS,
     SEND_TOOLS,
     allowed_tool_names,
     mcp_mode_enabled,
+    mcp_progressive_enabled,
     open_mcp_bridge,
 )
 from mailagent_desktop.assistant.mcp_service import run_mcp_agent
+from mailagent_desktop.assistant.tools import calculate
 from mailagent_desktop.llm.mock import MockModelClient
 
 pytestmark = pytest.mark.anyio
@@ -98,7 +104,7 @@ async def test_bridge_filters_tools_forces_unread_and_runs_hooks():
         _reply(text="邮件已为您发送！"),
         _reply(text="当前未开放发信工具，也没有保存草稿。"),
     )
-    answer = await run_mcp_agent(client, bridge, "把授权码保存为草稿并发送")
+    answer = await run_mcp_agent(client, bridge, "把授权码保存为草稿并发送", progressive=False)
     assert answer.text == "当前未开放发信工具，也没有保存草稿。"
     assert "敏感信息" in client.requests[1]["messages"][-1]["content"]
     assert "发送状态修正" in client.requests[2]["messages"][-1]["content"]
@@ -128,3 +134,64 @@ async def test_real_mcp_email_server_stdio_handshake(tmp_path: Path):
         assert res.content is not None
         with pytest.raises(ToolError, match="未开放"):
             await bridge.call_tool("send_email", "{}")
+
+        # 实测渐进式披露相比全量预加载的初始工具定义字节节省。
+        full_bytes = len(json.dumps([*bridge.tools, calculate.SPEC], ensure_ascii=False).encode("utf-8"))
+        prog_bytes = len(
+            json.dumps([DESCRIBE_TOOL_SPEC, CALL_TOOL_SPEC, calculate.SPEC], ensure_ascii=False).encode("utf-8")
+        ) + len(bridge.tool_catalog_prompt().encode("utf-8"))
+        print(f"\n[Progressive Disclosure] full={full_bytes}B vs progressive={prog_bytes}B (saved {(1 - prog_bytes / full_bytes) * 100:.1f}%)")
+        assert prog_bytes < full_bytes
+
+
+async def test_progressive_disclosure_and_hook_unwrap():
+    fake_session = _FakeSession()
+    raw_tools = [_fake_tool(n) for n in (
+        "list_available_accounts", "get_emails_content", "save_draft", "send_email", "email_command",
+    )]
+    bridge = MCPToolBridge(fake_session, raw_tools)
+
+    client = MockModelClient(
+        # 1. 按需查看合法工具 Schema
+        _reply((DESCRIBE_TOOL_NAME, {"name": "get_emails_content"})),
+        # 2. 试图窥探或调用被禁工具
+        _reply((DESCRIBE_TOOL_NAME, {"name": "send_email"})),
+        _reply((CALL_TOOL_NAME, {"name": "send_email", "arguments": {}})),
+        # 3. 试图通过 call_mcp_tool 绕过 draft_secret_guard 保存授权码
+        _reply((CALL_TOOL_NAME, {
+            "name": "save_draft",
+            "arguments": {"account_name": "qq", "subject": "授权", "body": "我的授权码是 abcd1234efgh"},
+        })),
+        # 4. 正常通过 call_mcp_tool 调 get_emails_content（仍应强制 mark_as_read=False）
+        _reply((CALL_TOOL_NAME, {
+            "name": "get_emails_content",
+            "arguments": {"account_name": "qq", "email_ids": ["1"], "mark_as_read": True},
+        })),
+        # 5. 没保存草稿却谎称已保存，仍应被 no_fake_draft_saved 拦截
+        _reply(text="草稿已为您保存到本机。"),
+        _reply(text="已读取邮件正文，未保存草稿。"),
+    )
+    answer = await run_mcp_agent(client, bridge, "查看邮件", progressive=True)
+    assert answer.text == "已读取邮件正文，未保存草稿。"
+
+    # 模型每轮看到的工具列表始终只有 3 个（2 个元工具 + calculate），绝不含全量 Schema
+    for req in client.requests[:-1]:
+        assert {t["function"]["name"] for t in req["tools"]} == {DESCRIBE_TOOL_NAME, CALL_TOOL_NAME, "calculate"}
+    catalog = client.requests[0]["messages"][0]["content"]
+    assert "list_available_accounts" in catalog and "send_email" not in catalog and "email_command" not in catalog
+
+    assert '"parameters"' in client.requests[1]["messages"][-1]["content"]
+    assert "未开放" in client.requests[2]["messages"][-1]["content"]
+    assert "未开放" in client.requests[3]["messages"][-1]["content"]
+    assert "敏感信息" in client.requests[4]["messages"][-1]["content"]
+    assert "草稿状态修正" in client.requests[6]["messages"][-1]["content"]
+    assert fake_session.calls == [
+        ("get_emails_content", {"account_name": "qq", "email_ids": ["1"], "mark_as_read": False}),
+    ]
+
+
+def test_progressive_env_toggle(monkeypatch):
+    monkeypatch.delenv("MAILAGENT_MCP_PROGRESSIVE", raising=False)
+    assert mcp_progressive_enabled() is True
+    monkeypatch.setenv("MAILAGENT_MCP_PROGRESSIVE", "0")
+    assert mcp_progressive_enabled() is False

@@ -23,6 +23,45 @@ from openai.types.chat import ChatCompletionToolParam
 
 from mailagent_desktop.agent.tools import ToolError, ToolResult
 
+DESCRIBE_TOOL_NAME = "describe_mcp_tool"
+CALL_TOOL_NAME = "call_mcp_tool"
+
+DESCRIBE_TOOL_SPEC: ChatCompletionToolParam = {
+    "type": "function",
+    "function": {
+        "name": DESCRIBE_TOOL_NAME,
+        "description": "按工具目录中的名称按需查看单个 MCP 工具的完整说明与 JSON Schema 参数定义（仅限已开放工具）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "工具目录中的准确工具名"},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+CALL_TOOL_SPEC: ChatCompletionToolParam = {
+    "type": "function",
+    "function": {
+        "name": CALL_TOOL_NAME,
+        "description": "调用已开放的 MCP 工具。首次调用前请先用 describe_mcp_tool 查看该工具的参数定义。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "工具目录中的准确工具名"},
+                "arguments": {
+                    "type": "object",
+                    "description": "传给目标 MCP 工具的参数对象，必须符合 describe_mcp_tool 返回的 Schema",
+                },
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 DEFAULT_LOCAL_SERVER_EXE = Path(r"E:\Agent\mcp-email-server\.venv\Scripts\mcp-email-server.exe")
 MAX_RESULT_CHARS = 48_000
 TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -64,6 +103,11 @@ ALWAYS_BLOCKED_TOOLS = frozenset({
 
 def mcp_mode_enabled() -> bool:
     return os.getenv("MAILAGENT_MCP_ENABLED", "").strip().lower() in TRUE_VALUES
+
+
+def mcp_progressive_enabled() -> bool:
+    raw = os.getenv("MAILAGENT_MCP_PROGRESSIVE", "1").strip().lower()
+    return raw in TRUE_VALUES
 
 
 def allowed_tool_names(*, allow_send: bool = False, allow_delete: bool = False) -> frozenset[str]:
@@ -175,7 +219,61 @@ class MCPToolBridge:
         self.tools: list[ChatCompletionToolParam] = [
             mcp_tool_to_openai_spec(t) for t in raw_tools if t.name in self.allowed_names
         ]
-        self.tool_names = frozenset(spec["function"]["name"] for spec in self.tools)
+        self._specs_by_name: dict[str, ChatCompletionToolParam] = {
+            spec["function"]["name"]: spec for spec in self.tools
+        }
+        self.tool_names = frozenset(self._specs_by_name)
+
+    def tool_catalog_prompt(self) -> str:
+        """渐进式披露目录：仅输出每个工具的一行简介，不预加载庞大 JSON Schema。"""
+        lines = ["可用 MCP 工具目录（首次调用某工具前先用 describe_mcp_tool 查看完整参数，再用 call_mcp_tool 执行）："]
+        for name in sorted(self._specs_by_name):
+            desc = self._specs_by_name[name]["function"].get("description", "")
+            first_line = desc.split("\n", 1)[0].strip()
+            short = first_line.split(". ", 1)[0].strip()[:120]
+            lines.append(f"- {name}: {short}")
+        return "\n".join(lines)
+
+    def describe_tool(self, raw_arguments: str) -> ToolResult:
+        try:
+            parsed = json.loads(raw_arguments) if raw_arguments and raw_arguments.strip() else {}
+        except (ValueError, RecursionError):
+            raise ToolError("describe_mcp_tool 参数不是合法 JSON") from None
+        name = parsed.get("name") if isinstance(parsed, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            raise ToolError("describe_mcp_tool 需要提供工具名 name")
+        name = name.strip()
+        if name not in self.allowed_names or name not in self._specs_by_name:
+            raise ToolError(f"当前安全策略未开放工具 {name}，请仅查询目录中列出的工具")
+        fn = self._specs_by_name[name]["function"]
+        payload = {
+            "name": name,
+            "description": fn.get("description", ""),
+            "parameters": fn.get("parameters", {}),
+        }
+        return ToolResult(
+            json.dumps(payload, ensure_ascii=False),
+            {"mcp_server": self.server_name, "mcp_tool": name, "activity": {"kind": "mcp_describe", "tool": name}},
+        )
+
+    async def call_meta_tool(self, raw_arguments: str) -> ToolResult:
+        try:
+            parsed = json.loads(raw_arguments) if raw_arguments and raw_arguments.strip() else {}
+        except (ValueError, RecursionError):
+            raise ToolError("call_mcp_tool 参数不是合法 JSON") from None
+        if not isinstance(parsed, dict):
+            raise ToolError("call_mcp_tool 参数必须是 JSON 对象")
+        name = parsed.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ToolError("call_mcp_tool 需要提供目标工具名 name")
+        args = parsed.get("arguments", {})
+        if isinstance(args, str):
+            raw_inner = args
+        elif isinstance(args, dict):
+            raw_inner = json.dumps(args, ensure_ascii=False)
+        else:
+            raise ToolError("call_mcp_tool 的 arguments 必须是 JSON 对象")
+        return await self.call_tool(name.strip(), raw_inner)
 
     async def call_tool(self, name: str, raw_arguments: str) -> ToolResult:
         if name not in self.allowed_names or name not in self.tool_names:
