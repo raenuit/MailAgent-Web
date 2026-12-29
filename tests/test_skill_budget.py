@@ -15,16 +15,13 @@ pytestmark = pytest.mark.anyio
 
 async def test_same_definitions_new_permissions_and_repeat():
     session = SkillSession(load_builtin_skills())
-    session.check_tool("search_mail")
-    with pytest.raises(ToolError, match="先用 load_skill"):
-        session.check_tool("analyze_emails")
+    assert not session.has_capability("mail:list")
     args = '{"name":"interview-search"}'
     assert session.load(args).retain_batch
     assert not session.load(args).retain_batch
-    session.check_tool("analyze_emails")
-    with pytest.raises(ToolError, match="不允许"):
-        session.check_tool("send_mail")
-    session.check_tool("read_mail")
+    assert session.has_capability("mail:list")
+    assert session.has_capability("mail:read")
+    assert not session.has_capability("mail:send")
 
 
 async def test_reused_call_ids_keep_the_first_complete_batch(monkeypatch):

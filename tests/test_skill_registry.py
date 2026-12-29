@@ -13,7 +13,7 @@ def add(root: Path, name: str, folder=None):
     source = root / (folder or name) / "SKILL.md"
     source.parent.mkdir(parents=True)
     source.write_text(
-        f"---\nname: {name}\ndescription: 查找邮件\nallowed_tools: [search_mail]\n---\n内部操作说明",
+        f"---\nname: {name}\ndescription: 查找邮件\ncapabilities: [mail:list]\n---\n内部操作说明",
         encoding="utf8",
     )
     return source
@@ -21,7 +21,7 @@ def add(root: Path, name: str, folder=None):
 
 def test_builtin_registry():
     skills = load_builtin_skills()
-    assert "next_cursor" in skills.get("interview-search").body
+    assert "批量" in skills.get("interview-search").body
     assert "body" not in str(skills.catalog())
 
 

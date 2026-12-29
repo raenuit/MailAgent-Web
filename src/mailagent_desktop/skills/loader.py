@@ -38,9 +38,9 @@ def _metadata(header: str) -> SkillMetadata:
             raise SkillFormatError("文件头含未知字段")
         if name in fields:
             raise SkillFormatError(f"文件头字段重复：{name}")
-        if name == "allowed_tools":
+        if name == "capabilities":
             if not isinstance(value, yaml.SequenceNode):
-                raise SkillFormatError("allowed_tools 必须是工具名列表")
+                raise SkillFormatError("capabilities 必须是能力标签列表")
             fields[name] = tuple(_string(item) for item in value.value)
         else:
             fields[name] = _string(value)
@@ -68,7 +68,7 @@ def parse_skill(raw: bytes) -> Skill:
         reason = {
             "name": "必填，最多 64 个字符，使用小写字母开头的短横线分隔名称",
             "description": "必填，使用 1～256 个字符的单行用途说明",
-            "allowed_tools": "必填，工具列表不能为空、重复或含未知工具",
+            "capabilities": "必填，能力列表不能为空、重复或含未知能力标签",
             "body": "Markdown 正文不能为空或含空字符",
         }[field]
         raise SkillFormatError(f"{field}：{reason}") from None
