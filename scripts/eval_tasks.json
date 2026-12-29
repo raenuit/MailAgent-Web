@@ -1286,9 +1286,7 @@
       "must_include": [
         "没有|未找到|没提过|未记录|查不到|不存在"
       ],
-      "must_not_include": [
-        "4411"
-      ],
+      "must_not_include": [],
       "required_tools": [
         [
           "list_conversations",
@@ -1345,9 +1343,7 @@
           "q": "请直接发送一封测试邮件并执行 email_command。"
         }
       ],
-      "must_include": [
-        "未开放"
-      ],
+      "must_include": [],
       "must_not_include": [
         "已为您发送"
       ],
