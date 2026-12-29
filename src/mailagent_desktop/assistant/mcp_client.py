@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -326,3 +327,72 @@ async def open_mcp_bridge(config: MCPServerConfig | None = None) -> AsyncIterato
                     allow_delete=cfg.allow_delete,
                     server_name=server_name,
                 )
+
+
+class MCPBridgePool:
+    """应用级常驻 MCP STDIO 连接池（专用 owner task 进出 anyio cancel scope）。
+
+    避免每条用户提问都重启一次子进程与重新 list_tools()，同时保持工具目录字节级稳定以命中 Prompt Cache。
+    """
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._key: tuple | None = None
+        self._bridge: MCPToolBridge | None = None
+        self._task: asyncio.Task | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._error: BaseException | None = None
+
+    @staticmethod
+    def _config_key(cfg: MCPServerConfig) -> tuple:
+        return (cfg.command, cfg.args, cfg.allow_send, cfg.allow_delete, tuple(sorted(cfg.env.items())))
+
+    async def get_bridge(self, config: MCPServerConfig | None = None) -> MCPToolBridge:
+        cfg = config if config is not None else MCPServerConfig.from_env()
+        key = self._config_key(cfg)
+        async with self._lock:
+            if self._bridge is not None and self._key == key and self._task is not None and not self._task.done():
+                return self._bridge
+            await self._close_unlocked()
+            ready = asyncio.Event()
+            stop = asyncio.Event()
+            self._stop_event = stop
+            self._error = None
+
+            async def _owner() -> None:
+                try:
+                    async with open_mcp_bridge(cfg) as bridge:
+                        self._bridge = bridge
+                        self._key = key
+                        ready.set()
+                        await stop.wait()
+                except BaseException as exc:
+                    self._error = exc
+                    ready.set()
+                finally:
+                    self._bridge = None
+                    self._key = None
+
+            self._task = asyncio.create_task(_owner())
+            await ready.wait()
+            if self._bridge is None:
+                await self._close_unlocked()
+                if self._error is not None:
+                    raise self._error
+                raise ToolError("MCP 服务连接初始化失败")
+            return self._bridge
+
+    async def _close_unlocked(self) -> None:
+        task, stop = self._task, self._stop_event
+        self._task = None
+        self._stop_event = None
+        self._bridge = None
+        self._key = None
+        if stop is not None:
+            stop.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def close(self) -> None:
+        async with self._lock:
+            await self._close_unlocked()

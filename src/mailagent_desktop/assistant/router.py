@@ -198,10 +198,13 @@ async def remove_conversation(request: Request, key: ConversationKey):
         state.deleting_conversations.discard(key)
 
 
-async def _answer(sessions, data: Question, run: ChatRun, skills: SkillRegistry):
+async def _answer(sessions, data: Question, run: ChatRun, skills: SkillRegistry, mcp_pool=None):
     try:
         if mcp_mode_enabled() and not data.writing:
-            answer = await ask_mail_mcp(sessions, data.account_ids, data.question, run=run)
+            answer = await ask_mail_mcp(
+                sessions, data.account_ids, data.question, run=run,
+                follow=data.follow, skills=skills, mcp_pool=mcp_pool,
+            )
         else:
             answer = await ask_mail(sessions, data.account_ids, data.question, run=run, follow=data.follow,
                                     skills=skills, writing=data.writing, selected_draft=data.selected_draft,
@@ -290,7 +293,9 @@ async def _stream(request, sessions, data, run):
         yield _frame("error", {"code": "cancelled", "message": "会话已停止。"})
         return
     registry = request.app.state.running_agents
-    run.task = asyncio.create_task(_answer(sessions, data, run, request.app.state.skills))
+    run.task = asyncio.create_task(_answer(
+        sessions, data, run, request.app.state.skills, getattr(request.app.state, "mcp_pool", None),
+    ))
     registry[run.id] = run
     # 处理任务尚未进入协程就被取消的情况。
     run.task.add_done_callback(lambda _: run.emit("closed"))

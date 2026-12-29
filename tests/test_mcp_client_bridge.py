@@ -195,3 +195,157 @@ def test_progressive_env_toggle(monkeypatch):
     assert mcp_progressive_enabled() is True
     monkeypatch.setenv("MAILAGENT_MCP_PROGRESSIVE", "0")
     assert mcp_progressive_enabled() is False
+
+
+async def test_search_dedup_and_reply_requires_read_mail_in_progressive_mode():
+    class _RichFakeSession:
+        def __init__(self):
+            self.calls = []
+            self.fail_next_search = True
+
+        async def call_tool(self, name, arguments):
+            self.calls.append((name, arguments))
+            if name == "list_emails_metadata":
+                if self.fail_next_search:
+                    self.fail_next_search = False
+                    return types.CallToolResult(content=[types.TextContent(type="text", text="timeout")], is_error=True)
+                return types.CallToolResult(content=[types.TextContent(type="text", text='{"emails":[{"id":"1"}]}')])
+            if name == "get_emails_content":
+                return types.CallToolResult(content=[types.TextContent(type="text", text='{"body":"hi"}')])
+            if name == "save_draft":
+                return types.CallToolResult(content=[types.TextContent(type="text", text='{"saved":true}')])
+            return types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+
+    fake = _RichFakeSession()
+    raw_tools = [_fake_tool(n) for n in ("list_emails_metadata", "get_emails_content", "save_draft")]
+    bridge = MCPToolBridge(fake, raw_tools)
+    search_args = {"account_name": "qq", "subject": "面试"}
+    reply_args = {"account_name": "qq", "subject": "Re: 面试", "body": "收到，准时参加", "in_reply_to": "<m1@test>"}
+
+    client = MockModelClient(
+        # 1. 首次搜索失败 → 不记入去重集合
+        _reply((CALL_TOOL_NAME, {"name": "list_emails_metadata", "arguments": search_args})),
+        # 2. 重试相同搜索成功 → 记入去重集合
+        _reply((CALL_TOOL_NAME, {"name": "list_emails_metadata", "arguments": search_args})),
+        # 3. 再次重复相同搜索 → 应被 search_dedup_guard 拦截
+        _reply((CALL_TOOL_NAME, {"name": "list_emails_metadata", "arguments": search_args})),
+        # 4. 未读正文直接带 in_reply_to 建草稿 → 应被 reply_requires_read_mail 拦截
+        _reply((CALL_TOOL_NAME, {"name": "save_draft", "arguments": reply_args})),
+        # 5. 先读正文，再保存回复草稿 → 放行！
+        _reply((CALL_TOOL_NAME, {"name": "get_emails_content", "arguments": {"account_name": "qq", "email_ids": ["1"]}})),
+        _reply((CALL_TOOL_NAME, {"name": "save_draft", "arguments": reply_args})),
+        _reply(text="草稿已保存到本机。"),
+    )
+    answer = await run_mcp_agent(client, bridge, "找面试并起草回复", progressive=True)
+    assert answer.text == "草稿已保存到本机。"
+    assert "完全相同的 list_emails_metadata" in client.requests[3]["messages"][-1]["content"]
+    assert "get_emails_content" in client.requests[4]["messages"][-1]["content"]
+    assert [n for n, _ in fake.calls] == [
+        "list_emails_metadata", "list_emails_metadata", "get_emails_content", "save_draft",
+    ]
+
+
+@pytest.mark.skipif(not DEFAULT_LOCAL_SERVER_EXE.exists(), reason="本地未安装 mcp-email-server")
+async def test_mcp_bridge_pool_reuses_real_server_and_closes_cleanly(tmp_path: Path):
+    from mailagent_desktop.assistant.mcp_client import MCPBridgePool
+
+    cfg_file = tmp_path / "empty.toml"
+    cfg_file.write_text("", encoding="utf-8")
+    config = MCPServerConfig(
+        command=str(DEFAULT_LOCAL_SERVER_EXE),
+        args=("stdio",),
+        env={"MCP_EMAIL_SERVER_CONFIG_PATH": str(cfg_file), "PYTHONUTF8": "1"},
+    )
+    pool = MCPBridgePool()
+    try:
+        first = await pool.get_bridge(config)
+        second = await pool.get_bridge(config)
+        assert first is second
+        res = await first.call_tool("list_available_accounts", "{}")
+        assert res.content is not None
+    finally:
+        await pool.close()
+
+
+async def test_ask_mail_mcp_multiturn_context_memory_and_history_tools(tmp_path: Path, monkeypatch):
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    from mailagent_desktop.assistant import settings as model_settings
+    from mailagent_desktop.assistant.chat import ChatRun
+    from mailagent_desktop.assistant.conversation import FollowUp
+    from mailagent_desktop.assistant.mcp_service import ask_mail_mcp
+    from mailagent_desktop.assistant.models import AIGrant, ChatContextItem, ChatConversation, ChatConversationAccount, ModelSettings
+    from mailagent_desktop.email_accounts.models import EmailAccount
+    from mailagent_desktop.memory.models import Memory, MemorySettings
+    from mailagent_desktop.skills import load_builtin_skills
+    from mailagent_desktop.storage.database import create_engine, upgrade_database
+
+    db_path = tmp_path / "mcp_agent.sqlite3"
+    upgrade_database(db_path)
+    engine = create_engine(db_path)
+    try:
+        sessions = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        conv_id = "a" * 32
+        async with sessions.begin() as db:
+            db.add(ModelSettings(id=1, revision="r1", base_url="http://127.0.0.1:9999/v1", model="mock", key_ciphertext=b""))
+            db.add(EmailAccount(
+                id=1, provider="qq", email="123456@qq.com", account_key="123456@qq.com",
+                auth_type="auth_code", credential_ciphertext=b"cipher", status="active", binding_version=1,
+            ))
+            await db.flush()
+            db.add(AIGrant(account_id=1, settings_id=1))
+            ms = await db.get(MemorySettings, 1)
+            ms.enabled = True
+            ms.confirmed_base_url = "http://127.0.0.1:9999/v1"
+            ms.revision += 1
+            db.add(Memory(title="语气偏好", category="preference", content="回复简洁礼貌", source="manual"))
+            db.add(ChatConversation(id=conv_id, title="MCP 测试会话", confirmed_base_url="http://127.0.0.1:9999/v1"))
+            await db.flush()
+            db.add(ChatConversationAccount(conversation_id=conv_id, account_id=1))
+
+        fake_session = _FakeSession()
+        raw_tools = [_fake_tool(n) for n in ("list_emails_metadata", "get_emails_content", "save_draft")]
+        bridge = MCPToolBridge(fake_session, raw_tools)
+        skills = load_builtin_skills()
+
+        c1 = MockModelClient(
+            _reply((CALL_TOOL_NAME, {"name": "get_emails_content", "arguments": {"account_name": "qq", "email_ids": ["1"]}})),
+            _reply(text="第一轮已读完正文。"),
+        )
+        monkeypatch.setattr(model_settings, "OpenAIClient", lambda **_kw: c1)
+        run1 = ChatRun()
+        f1 = FollowUp(conversation_id=conv_id, request_id="1" * 32, expected_last_turn_id=None, compact=True)
+        ans1 = await ask_mail_mcp(sessions, [1], "读一下第一封", run=run1, follow=f1, skills=skills, bridge=bridge)
+        assert ans1.text == "第一轮已读完正文。" and run1.turn_id is not None
+
+        # 验证 L0 记忆注入、历史工具与技能工具注册
+        tool_names = {t["function"]["name"] for t in c1.requests[0]["tools"]}
+        assert {DESCRIBE_TOOL_NAME, CALL_TOOL_NAME, "calculate", "load_skill",
+                "list_conversations", "search_history", "read_history"} <= tool_names
+        assert any("回复简洁礼貌" in (m.get("content") or "") for m in c1.requests[0]["messages"])
+
+        # 第二轮：不重读原信直接带 in_reply_to 建草稿（依赖从第一轮历史恢复 prior_has_read_content！）
+        c2 = MockModelClient(
+            _reply((CALL_TOOL_NAME, {
+                "name": "save_draft",
+                "arguments": {"account_name": "qq", "subject": "Re: 测试", "body": "好的", "in_reply_to": "<m1@test>"},
+            })),
+            _reply(text="草稿已保存。"),
+        )
+        monkeypatch.setattr(model_settings, "OpenAIClient", lambda **_kw: c2)
+        run2 = ChatRun()
+        f2 = FollowUp(conversation_id=conv_id, request_id="2" * 32, expected_last_turn_id=run1.turn_id, compact=True)
+        ans2 = await ask_mail_mcp(sessions, [1], "帮我起草回复", run=run2, follow=f2, skills=skills, bridge=bridge)
+        assert ans2.text == "草稿已保存。"
+
+        # 静态前缀字节级完全一致（保障 Prompt Caching 稳定！）
+        assert c1.requests[0]["messages"][0]["content"] == c2.requests[0]["messages"][0]["content"]
+        assert c1.requests[0]["tools"] == c2.requests[0]["tools"]
+        assert any(name == "save_draft" for name, _ in fake_session.calls)
+
+        async with sessions() as db:
+            items = list(await db.scalars(select(ChatContextItem).where(ChatContextItem.conversation_id == conv_id)))
+            assert len(items) >= 4
+    finally:
+        await engine.dispose()

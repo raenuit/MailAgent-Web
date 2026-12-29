@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from mailagent_desktop.assistant.batch import MAX_BATCH_CONCURRENCY
+from mailagent_desktop.assistant.mcp_client import MCPBridgePool
 from mailagent_desktop.assistant.router import router as assistant_router
 from mailagent_desktop.config import database_path
 from mailagent_desktop.email_accounts.router import router as accounts_router
@@ -71,6 +72,7 @@ async def lifespan(app: FastAPI):
         app.state.data_dir = path.parent
         app.state.file_slots = asyncio.Semaphore(2)
         app.state.downloading = set()
+        app.state.mcp_pool = MCPBridgePool()
         async with app.state.sessions() as session:
             await session.execute(text("SELECT 1 FROM email_accounts LIMIT 1"))
         try:
@@ -84,6 +86,7 @@ async def lifespan(app: FastAPI):
             await asyncio.gather(*(run.task for run in runs), return_exceptions=True)
             app.state.running_agents.clear()
             app.state.search_cache.clear()
+            await app.state.mcp_pool.close()
     finally:
         lease.close()
         await engine.dispose()
