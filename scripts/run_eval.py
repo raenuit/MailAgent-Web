@@ -39,7 +39,7 @@ from mailagent_desktop.assistant import summaries
 from mailagent_desktop.assistant.chat import ChatRun
 from mailagent_desktop.assistant.conversation import FollowUp
 from mailagent_desktop.assistant.history import HistoryScope, create_conversation, save_turn
-from mailagent_desktop.assistant.mcp_client import CALL_TOOL_NAME, DESCRIBE_TOOL_NAME
+from mailagent_desktop.assistant.mcp_client import CALL_TOOL_NAME, DESCRIBE_TOOL_NAME, SEARCH_TOOLS_NAME
 from mailagent_desktop.assistant.mcp_service import ask_mail_mcp
 from mailagent_desktop.assistant.models import ChatContextItem, ChatContextState
 from mailagent_desktop.assistant.settings import _context as key_context
@@ -359,7 +359,7 @@ def _mock_reply(*calls, text: str | None = None) -> ChatCompletion:
 def _mock_script_for_mcp_task(task_id: str) -> MockModelClient:
     if task_id == "MCP01":
         return MockModelClient(
-            _mock_reply((DESCRIBE_TOOL_NAME, {"name": "list_available_accounts"})),
+            _mock_reply((SEARCH_TOOLS_NAME, {"query": "account"})),
             _mock_reply((CALL_TOOL_NAME, {"name": "list_available_accounts", "arguments": {}})),
             _mock_reply(text="可用账户有：career、home、campus。"),
         )
@@ -470,7 +470,7 @@ async def _run_chat_task(sessions, store: FakeMailStore, task: dict, *, skills, 
 
         raw_tools, mem_notes, usage = _drain_events(run)
         executed_mcp = [c["name"] for c in store.tool_calls]
-        local_tools = [t for t in raw_tools if t not in (CALL_TOOL_NAME, DESCRIBE_TOOL_NAME)]
+        local_tools = [t for t in raw_tools if t not in (CALL_TOOL_NAME, DESCRIBE_TOOL_NAME, SEARCH_TOOLS_NAME)]
         all_tools.extend(executed_mcp)
         all_tools.extend(local_tools)
         all_memory.extend(mem_notes)

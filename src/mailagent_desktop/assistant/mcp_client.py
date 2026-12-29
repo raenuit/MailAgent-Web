@@ -24,18 +24,53 @@ from openai.types.chat import ChatCompletionToolParam
 
 from mailagent_desktop.agent.tools import ToolError, ToolResult
 
+SEARCH_TOOLS_NAME = "search_mcp_tools"
 DESCRIBE_TOOL_NAME = "describe_mcp_tool"
 CALL_TOOL_NAME = "call_mcp_tool"
+
+SEARCH_TOOLS_SPEC: ChatCompletionToolParam = {
+    "type": "function",
+    "function": {
+        "name": SEARCH_TOOLS_NAME,
+        "description": (
+            "按关键词或 MCP 服务名搜索已开放的 MCP 工具。"
+            "传具体动词/名词（如 'draft'、'list email'、'attachment'、'reply'）直接返回最匹配工具的完整参数 Schema；"
+            "传服务名或 '*' 返回紧凑的一行简介清单。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "搜索关键词（推荐英文动词/名词，也支持常见中文词）、MCP 服务名，或 '*' 浏览清单",
+                },
+                "server": {
+                    "type": "string",
+                    "description": "可选：仅在指定 MCP 服务名下搜索或列出工具",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "default": 5,
+                    "description": "关键词搜索时返回完整 Schema 的工具数量上限",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 DESCRIBE_TOOL_SPEC: ChatCompletionToolParam = {
     "type": "function",
     "function": {
         "name": DESCRIBE_TOOL_NAME,
-        "description": "按工具目录中的名称按需查看单个 MCP 工具的完整说明与 JSON Schema 参数定义（仅限已开放工具）。",
+        "description": "按工具名查看单个已开放 MCP 工具的完整说明与 JSON Schema 参数定义（适合先浏览清单后再按需查看）。",
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "工具目录中的准确工具名"},
+                "name": {"type": "string", "description": "准确的工具名"},
             },
             "required": ["name"],
             "additionalProperties": False,
@@ -47,14 +82,14 @@ CALL_TOOL_SPEC: ChatCompletionToolParam = {
     "type": "function",
     "function": {
         "name": CALL_TOOL_NAME,
-        "description": "调用已开放的 MCP 工具。首次调用前请先用 describe_mcp_tool 查看该工具的参数定义。",
+        "description": "调用已开放的 MCP 工具。首次调用前请先用 search_mcp_tools 或 describe_mcp_tool 获取该工具的参数定义。",
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "工具目录中的准确工具名"},
+                "name": {"type": "string", "description": "准确的工具名"},
                 "arguments": {
                     "type": "object",
-                    "description": "传给目标 MCP 工具的参数对象，必须符合 describe_mcp_tool 返回的 Schema",
+                    "description": "传给目标 MCP 工具的参数对象，必须符合其 Schema",
                 },
             },
             "required": ["name"],
@@ -62,6 +97,29 @@ CALL_TOOL_SPEC: ChatCompletionToolParam = {
         },
     },
 }
+
+# 少量通用中文→英文词根映射，缓解中文提问与英文 MCP 工具描述不对齐（不针对单个工具硬编码）。
+_ZH_QUERY_HINTS = {
+    "草稿": "draft",
+    "附件": "attachment",
+    "账户": "account",
+    "账号": "account",
+    "发件": "sender",
+    "收件": "recipient",
+    "回复": "reply",
+    "列表": "list",
+    "搜索": "list",
+    "查信": "list metadata",
+    "检索": "list metadata",
+    "正文": "content",
+    "邮件箱": "mailbox",
+    "文件夹": "mailbox",
+    "标签": "tag",
+    "发送": "send",
+    "删除": "delete",
+}
+_BROWSE_ALL_TOKENS = frozenset({"*", "all", "全部", "所有"})
+_EMAIL_SERVER_ALIASES = frozenset({"mail", "email", "emails", "邮箱", "邮件"})
 
 DEFAULT_LOCAL_SERVER_EXE = Path(r"E:\Agent\mcp-email-server\.venv\Scripts\mcp-email-server.exe")
 MAX_RESULT_CHARS = 48_000
@@ -220,16 +278,131 @@ class MCPToolBridge:
             spec["function"]["name"]: spec for spec in self.tools
         }
         self.tool_names = frozenset(self._specs_by_name)
+        self._search_index: dict[str, tuple[str, str, str]] = {}
+        for name, spec in self._specs_by_name.items():
+            fn = spec["function"]
+            desc = (fn.get("description") or "").lower()
+            props = (fn.get("parameters") or {}).get("properties") or {}
+            params_text = " ".join(
+                f"{k} {(v.get('description') or '') if isinstance(v, dict) else ''}"
+                for k, v in props.items()
+            ).lower()
+            self._search_index[name] = (name.lower(), desc, params_text)
+
+    def _short_summary(self, name: str) -> str:
+        desc = self._specs_by_name[name]["function"].get("description", "")
+        first_line = desc.split("\n", 1)[0].strip()
+        return first_line.split(". ", 1)[0].strip()[:120]
+
+    def _is_server_alias(self, token: str) -> bool:
+        srv = self.server_name.lower()
+        if token == srv or token in _BROWSE_ALL_TOKENS:
+            return True
+        return token in _EMAIL_SERVER_ALIASES and ("mail" in srv or "email" in srv)
 
     def tool_catalog_prompt(self) -> str:
-        """渐进式披露目录：仅输出每个工具的一行简介，不预加载庞大 JSON Schema。"""
-        lines = ["可用 MCP 工具目录（首次调用某工具前先用 describe_mcp_tool 查看完整参数，再用 call_mcp_tool 执行）："]
-        for name in sorted(self._specs_by_name):
-            desc = self._specs_by_name[name]["function"].get("description", "")
-            first_line = desc.split("\n", 1)[0].strip()
-            short = first_line.split(". ", 1)[0].strip()[:120]
-            lines.append(f"- {name}: {short}")
-        return "\n".join(lines)
+        """服务级渐进披露目录：只列出 MCP 服务与能力摘要，具体工具由 search_mcp_tools 动态发现。"""
+        return (
+            "可用 MCP 服务（调用工具前先用 search_mcp_tools 按关键词搜索并获取参数 Schema，"
+            "或传服务名/'*' 浏览清单；再用 call_mcp_tool 执行）：\n"
+            f"- {self.server_name} ({len(self._specs_by_name)} 个已开放工具): 邮箱账户、邮件列表检索、正文与附件读取、草稿读写"
+        )
+
+    def search_tools(self, raw_arguments: str) -> ToolResult:
+        try:
+            parsed = json.loads(raw_arguments) if raw_arguments and raw_arguments.strip() else {}
+        except (ValueError, RecursionError):
+            raise ToolError("search_mcp_tools 参数不是合法 JSON") from None
+        if not isinstance(parsed, dict):
+            raise ToolError("search_mcp_tools 参数必须是 JSON 对象")
+        raw_query = parsed.get("query")
+        if not isinstance(raw_query, str) or not raw_query.strip():
+            raise ToolError("search_mcp_tools 需要提供非空关键词 query")
+        query = raw_query.strip()
+        server_filter = parsed.get("server")
+        if server_filter is not None and not isinstance(server_filter, str):
+            raise ToolError("server 必须是字符串")
+        raw_limit = parsed.get("limit", 5)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not 1 <= raw_limit <= 10:
+            raise ToolError("limit 必须是 1 到 10 之间的整数")
+
+        q_lower = query.lower()
+        if server_filter and server_filter.strip() and server_filter.strip().lower() != self.server_name.lower():
+            if not self._is_server_alias(server_filter.strip().lower()):
+                return ToolResult(
+                    json.dumps({
+                        "mode": "search",
+                        "matches": [],
+                        "available_servers": [self.server_name],
+                        "hint": f"未找到 MCP 服务 {server_filter.strip()}，当前可用服务见 available_servers。",
+                    }, ensure_ascii=False),
+                    {"mcp_server": self.server_name, "activity": {"kind": "mcp_search", "query": query}},
+                )
+
+        # 传服务名（如 mail / mcp-email-server）或 '*' 时返回紧凑一行清单，避免一次塞爆 Schema。
+        if self._is_server_alias(q_lower):
+            items = [
+                {"name": name, "server": self.server_name, "summary": self._short_summary(name)}
+                for name in sorted(self._specs_by_name)
+            ]
+            return ToolResult(
+                json.dumps({"mode": "list", "server": self.server_name, "tools": items}, ensure_ascii=False),
+                {"mcp_server": self.server_name, "activity": {"kind": "mcp_search", "query": query}},
+            )
+
+        # 按空格/逗号/斜杠切词，并附加少量常见中文→英文映射。
+        raw_tokens = [tok for tok in q_lower.replace(",", " ").replace("/", " ").split() if tok]
+        expanded: list[str] = []
+        for tok in raw_tokens:
+            if tok not in expanded:
+                expanded.append(tok)
+            for zh, en in _ZH_QUERY_HINTS.items():
+                if zh in tok:
+                    for part in en.split():
+                        if part not in expanded:
+                            expanded.append(part)
+
+        scored: list[tuple[int, str]] = []
+        for name, (name_l, desc_l, params_l) in self._search_index.items():
+            score = 0
+            if q_lower == name_l:
+                score += 10
+            for tok in expanded:
+                if tok in name_l:
+                    score += 5
+                if tok in desc_l:
+                    score += 3
+                if tok in params_l:
+                    score += 1
+            if score > 0:
+                scored.append((score, name))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        top = scored[:raw_limit]
+        if not top:
+            return ToolResult(
+                json.dumps({
+                    "mode": "search",
+                    "matches": [],
+                    "available_servers": [self.server_name],
+                    "hint": "未找到匹配工具，可尝试更短的英文动词（如 draft/list/content/account），或传 query='*' 浏览清单。",
+                }, ensure_ascii=False),
+                {"mcp_server": self.server_name, "activity": {"kind": "mcp_search", "query": query}},
+            )
+
+        matches = []
+        for _score, name in top:
+            fn = self._specs_by_name[name]["function"]
+            matches.append({
+                "name": name,
+                "server": self.server_name,
+                "description": fn.get("description", ""),
+                "parameters": fn.get("parameters", {}),
+            })
+        return ToolResult(
+            json.dumps({"mode": "search", "matches": matches}, ensure_ascii=False),
+            {"mcp_server": self.server_name, "activity": {"kind": "mcp_search", "query": query}},
+        )
 
     def describe_tool(self, raw_arguments: str) -> ToolResult:
         try:

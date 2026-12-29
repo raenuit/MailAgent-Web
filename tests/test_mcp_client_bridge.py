@@ -23,6 +23,8 @@ from mailagent_desktop.assistant.mcp_client import (
     MCPServerConfig,
     MCPToolBridge,
     SAFE_TOOLS,
+    SEARCH_TOOLS_NAME,
+    SEARCH_TOOLS_SPEC,
     SEND_TOOLS,
     allowed_tool_names,
     mcp_progressive_enabled,
@@ -122,14 +124,56 @@ async def test_real_mcp_email_server_stdio_handshake(tmp_path: Path):
 
         full_bytes = len(json.dumps([*bridge.tools, calculate.SPEC], ensure_ascii=False).encode("utf-8"))
         prog_bytes = len(
-            json.dumps([DESCRIBE_TOOL_SPEC, CALL_TOOL_SPEC, calculate.SPEC], ensure_ascii=False).encode("utf-8")
+            json.dumps([SEARCH_TOOLS_SPEC, DESCRIBE_TOOL_SPEC, CALL_TOOL_SPEC, calculate.SPEC], ensure_ascii=False).encode("utf-8")
         ) + len(bridge.tool_catalog_prompt().encode("utf-8"))
         assert prog_bytes < full_bytes
+        print(f"\n[Progressive Disclosure + search_mcp_tools] full={full_bytes}B vs progressive={prog_bytes}B (saved {(1 - prog_bytes / full_bytes) * 100:.1f}%)")
+
+
+async def test_search_mcp_tools_verb_server_chinese_and_blocked():
+    from mcp import types
+
+    raw = [
+        types.Tool(name="list_available_accounts", description="List email accounts.", input_schema={"type": "object", "properties": {}}),
+        types.Tool(name="list_emails_metadata", description="List email metadata.", input_schema={"type": "object", "properties": {"mailbox_role": {"type": "string", "description": "drafts, sent"}}}),
+        types.Tool(name="get_emails_content", description="Get email body content.", input_schema={"type": "object", "properties": {"email_ids": {"type": "array"}}}),
+        types.Tool(name="save_draft", description="Save a new draft email without sending.", input_schema={"type": "object", "properties": {"subject": {"type": "string"}, "body": {"type": "string"}}}),
+        types.Tool(name="update_draft", description="Revise one verified draft.", input_schema={"type": "object", "properties": {"email_id": {"type": "string"}}}),
+        types.Tool(name="send_email", description="Send email immediately.", input_schema={"type": "object", "properties": {}}),
+        types.Tool(name="email_command", description="Raw command.", input_schema={"type": "object", "properties": {}}),
+    ]
+    bridge = MCPToolBridge(FakeMCPSession(), raw, server_name="mcp-email-server")
+
+    # 1. 搜具体动词 "draft"：直接返回完整 Schema，save_draft/update_draft 排前面，且绝不暴露 send_email/email_command
+    verb = json.loads(bridge.search_tools('{"query":"draft","limit":3}').content)
+    assert verb["mode"] == "search"
+    names = [m["name"] for m in verb["matches"]]
+    assert names[:2] == ["save_draft", "update_draft"]
+    assert "list_emails_metadata" in names  # 参数 mailbox_role 含 drafts
+    assert "parameters" in verb["matches"][0]
+    assert "send_email" not in names and "email_command" not in names
+
+    # 2. 中文关键词 "草稿" 也能命中 draft
+    zh = json.loads(bridge.search_tools('{"query":"草稿"}').content)
+    assert zh["matches"][0]["name"] in ("save_draft", "update_draft")
+
+    # 3. 搜服务名 "mail" 或 "*"：返回紧凑一行清单，不塞完整 parameters
+    listed = json.loads(bridge.search_tools('{"query":"mail"}').content)
+    assert listed["mode"] == "list"
+    listed_names = {t["name"] for t in listed["tools"]}
+    assert "save_draft" in listed_names and "send_email" not in listed_names
+    assert all("parameters" not in t for t in listed["tools"])
+
+    # 4. 搜被禁工具或不存在关键词：空结果 + 提示
+    blocked = json.loads(bridge.search_tools('{"query":"email_command"}').content)
+    assert blocked["mode"] == "search" and blocked["matches"] == []
+    assert "available_servers" in blocked
 
 
 async def test_progressive_disclosure_and_hook_unwrap():
     bridge = make_fake_bridge(("list_available_accounts", "get_emails_content", "save_draft", "send_email", "email_command"))
     client = MockModelClient(
+        _reply((SEARCH_TOOLS_NAME, {"query": "content"})),
         _reply((DESCRIBE_TOOL_NAME, {"name": "get_emails_content"})),
         _reply((DESCRIBE_TOOL_NAME, {"name": "send_email"})),
         _reply((CALL_TOOL_NAME, {"name": "send_email", "arguments": {}})),
@@ -148,14 +192,17 @@ async def test_progressive_disclosure_and_hook_unwrap():
     assert answer.text == "已读取邮件正文，未保存草稿。"
 
     for req in client.requests[:-1]:
-        assert {t["function"]["name"] for t in req["tools"]} == {DESCRIBE_TOOL_NAME, CALL_TOOL_NAME, "calculate"}
+        assert {t["function"]["name"] for t in req["tools"]} == {SEARCH_TOOLS_NAME, DESCRIBE_TOOL_NAME, CALL_TOOL_NAME, "calculate"}
     catalog = client.requests[0]["messages"][0]["content"]
-    assert "list_available_accounts" in catalog and "send_email" not in catalog and "email_command" not in catalog
-    assert '"parameters"' in client.requests[1]["messages"][-1]["content"]
-    assert "未开放" in client.requests[2]["messages"][-1]["content"]
+    # system 只含服务级摘要，不预塞全部工具名或被禁工具
+    assert "mcp-email-server" in catalog and "list_available_accounts" not in catalog
+    assert "send_email" not in catalog and "email_command" not in catalog
+    assert "get_emails_content" in client.requests[1]["messages"][-1]["content"]
+    assert '"parameters"' in client.requests[2]["messages"][-1]["content"]
     assert "未开放" in client.requests[3]["messages"][-1]["content"]
-    assert "敏感信息" in client.requests[4]["messages"][-1]["content"]
-    assert "草稿状态修正" in client.requests[6]["messages"][-1]["content"]
+    assert "未开放" in client.requests[4]["messages"][-1]["content"]
+    assert "敏感信息" in client.requests[5]["messages"][-1]["content"]
+    assert "草稿状态修正" in client.requests[7]["messages"][-1]["content"]
     assert bridge.session.calls == [
         ("get_emails_content", {"account_name": "qq", "email_ids": ["1"], "mark_as_read": False}),
     ]
@@ -250,7 +297,7 @@ async def test_ask_mail_mcp_multiturn_context_memory_and_history_tools(tmp_path:
         assert ans1.text == "第一轮已读完正文。" and run1.turn_id is not None
 
         tool_names = {t["function"]["name"] for t in c1.requests[0]["tools"]}
-        assert {DESCRIBE_TOOL_NAME, CALL_TOOL_NAME, "calculate", "load_skill",
+        assert {SEARCH_TOOLS_NAME, DESCRIBE_TOOL_NAME, CALL_TOOL_NAME, "calculate", "load_skill",
                 "list_conversations", "search_history", "read_history"} <= tool_names
         assert any("回复简洁礼貌" in (m.get("content") or "") for m in c1.requests[0]["messages"])
 

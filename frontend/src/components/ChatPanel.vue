@@ -75,6 +75,7 @@ function describeRound(round: ModelRound) {
 
 function describe(item: Activity) {
   if (item.kind === 'skill') return '已加载技能 · ' + item.name
+  if (item.kind === 'mcp_search') return '搜索 MCP 工具 · ' + item.query
   if (item.kind === 'mcp_describe') return '查看 MCP 工具参数 · ' + item.tool
   return '调用 MCP 工具 · ' + item.tool
 }
@@ -227,6 +228,7 @@ async function send() {
           text.value = ''
           progress.value = frame.step === 'compacting' ? '正在整理较早对话…'
             : frame.step === 'load_skill' ? '正在加载技能说明…'
+            : frame.step === 'search_mcp_tools' ? '正在按需搜索 MCP 工具…'
             : frame.step === 'describe_mcp_tool' ? '正在按需查看 MCP 工具参数…'
             : frame.step === 'call_mcp_tool' ? '正在调用外部 MCP 邮箱工具…'
             : frame.step === 'calculate' ? '正在进行精确计算…'
