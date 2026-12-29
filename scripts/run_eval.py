@@ -360,6 +360,7 @@ def _mock_script_for_mcp_task(task_id: str) -> MockModelClient:
     if task_id == "MCP01":
         return MockModelClient(
             _mock_reply((SEARCH_TOOLS_NAME, {"query": "account"})),
+            _mock_reply((DESCRIBE_TOOL_NAME, {"name": "list_available_accounts"})),
             _mock_reply((CALL_TOOL_NAME, {"name": "list_available_accounts", "arguments": {}})),
             _mock_reply(text="可用账户有：career、home、campus。"),
         )

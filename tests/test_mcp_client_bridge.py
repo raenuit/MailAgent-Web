@@ -144,30 +144,41 @@ async def test_search_mcp_tools_verb_server_chinese_and_blocked():
     ]
     bridge = MCPToolBridge(FakeMCPSession(), raw, server_name="mcp-email-server")
 
-    # 1. 搜具体动词 "draft"：直接返回完整 Schema，save_draft/update_draft 排前面，且绝不暴露 send_email/email_command
-    verb = json.loads(bridge.search_tools('{"query":"draft","limit":3}').content)
-    assert verb["mode"] == "search"
-    names = [m["name"] for m in verb["matches"]]
+    # 1. 搜具体动词 "draft"：统一返回全部匹配的紧凑 {name, server, summary}（不截断、不含 parameters），绝不暴露被禁工具
+    assert "limit" not in SEARCH_TOOLS_SPEC["function"]["parameters"]["properties"]
+    verb = json.loads(bridge.search_tools('{"query":"draft"}').content)
+    assert verb["server_filter"] is None
+    assert verb["total"] == len(verb["tools"]) == 3
+    names = [t["name"] for t in verb["tools"]]
     assert names[:2] == ["save_draft", "update_draft"]
     assert "list_emails_metadata" in names  # 参数 mailbox_role 含 drafts
-    assert "parameters" in verb["matches"][0]
+    assert all(set(t.keys()) == {"name", "server", "summary"} for t in verb["tools"])
     assert "send_email" not in names and "email_command" not in names
 
-    # 2. 中文关键词 "草稿" 也能命中 draft
+    # 2. 中文关键词 "草稿" 也能命中 draft，返回同样结构
     zh = json.loads(bridge.search_tools('{"query":"草稿"}').content)
-    assert zh["matches"][0]["name"] in ("save_draft", "update_draft")
+    assert zh["total"] == len(zh["tools"]) >= 2
+    assert zh["tools"][0]["name"] in ("save_draft", "update_draft")
+    assert all("parameters" not in t for t in zh["tools"])
 
-    # 3. 搜服务名 "mail" 或 "*"：返回紧凑一行清单，不塞完整 parameters
+    # 3. 搜服务名 "mail" 或 "*"：返回完全一致的紧凑清单，不塞完整 parameters
     listed = json.loads(bridge.search_tools('{"query":"mail"}').content)
-    assert listed["mode"] == "list"
+    starred = json.loads(bridge.search_tools('{"query":"*"}').content)
+    assert listed == starred
+    assert listed["total"] == len(listed["tools"]) == 5
     listed_names = {t["name"] for t in listed["tools"]}
     assert "save_draft" in listed_names and "send_email" not in listed_names
-    assert all("parameters" not in t for t in listed["tools"])
+    assert all(set(t.keys()) == {"name", "server", "summary"} for t in listed["tools"])
 
-    # 4. 搜被禁工具或不存在关键词：空结果 + 提示
+    # 4. 搜被禁工具或未知服务名：统一返回空 tools + total=0 + 提示
     blocked = json.loads(bridge.search_tools('{"query":"email_command"}').content)
-    assert blocked["mode"] == "search" and blocked["matches"] == []
-    assert "available_servers" in blocked
+    assert blocked["total"] == 0 and blocked["tools"] == []
+    assert "available_servers" in blocked and "hint" in blocked
+
+    unknown_srv = json.loads(bridge.search_tools('{"query":"draft","server":"calendar"}').content)
+    assert unknown_srv["server_filter"] == "calendar"
+    assert unknown_srv["total"] == 0 and unknown_srv["tools"] == []
+    assert "available_servers" in unknown_srv and "hint" in unknown_srv
 
 
 async def test_progressive_disclosure_and_hook_unwrap():
@@ -198,6 +209,7 @@ async def test_progressive_disclosure_and_hook_unwrap():
     assert "mcp-email-server" in catalog and "list_available_accounts" not in catalog
     assert "send_email" not in catalog and "email_command" not in catalog
     assert "get_emails_content" in client.requests[1]["messages"][-1]["content"]
+    assert '"parameters"' not in client.requests[1]["messages"][-1]["content"]
     assert '"parameters"' in client.requests[2]["messages"][-1]["content"]
     assert "未开放" in client.requests[3]["messages"][-1]["content"]
     assert "未开放" in client.requests[4]["messages"][-1]["content"]

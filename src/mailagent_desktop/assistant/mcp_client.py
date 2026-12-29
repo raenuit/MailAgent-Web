@@ -33,27 +33,20 @@ SEARCH_TOOLS_SPEC: ChatCompletionToolParam = {
     "function": {
         "name": SEARCH_TOOLS_NAME,
         "description": (
-            "按关键词或 MCP 服务名搜索已开放的 MCP 工具。"
-            "传具体动词/名词（如 'draft'、'list email'、'attachment'、'reply'）直接返回最匹配工具的完整参数 Schema；"
-            "传服务名或 '*' 返回紧凑的一行简介清单。"
+            "按关键词、MCP 服务名或 '*' 搜索已开放的 MCP 工具，"
+            "统一返回全部匹配工具的 {name, server, summary} 紧凑简介清单（不截断、不含完整参数 Schema）。"
+            "选定工具后再调用 describe_mcp_tool 获取完整参数 Schema（多个工具可同轮并发查询），最后用 call_mcp_tool 执行。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "搜索关键词（推荐英文动词/名词，也支持常见中文词）、MCP 服务名，或 '*' 浏览清单",
+                    "description": "搜索关键词（推荐英文动词/名词，也支持常见中文词）、MCP 服务名，或 '*' 浏览全部已开放工具",
                 },
                 "server": {
                     "type": "string",
                     "description": "可选：仅在指定 MCP 服务名下搜索或列出工具",
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 10,
-                    "default": 5,
-                    "description": "关键词搜索时返回完整 Schema 的工具数量上限",
                 },
             },
             "required": ["query"],
@@ -82,7 +75,7 @@ CALL_TOOL_SPEC: ChatCompletionToolParam = {
     "type": "function",
     "function": {
         "name": CALL_TOOL_NAME,
-        "description": "调用已开放的 MCP 工具。首次调用前请先用 search_mcp_tools 或 describe_mcp_tool 获取该工具的参数定义。",
+        "description": "调用已开放的 MCP 工具。首次调用前请先用 describe_mcp_tool 获取该工具的完整参数 Schema。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -303,10 +296,13 @@ class MCPToolBridge:
     def tool_catalog_prompt(self) -> str:
         """服务级渐进披露目录：只列出 MCP 服务与能力摘要，具体工具由 search_mcp_tools 动态发现。"""
         return (
-            "可用 MCP 服务（调用工具前先用 search_mcp_tools 按关键词搜索并获取参数 Schema，"
-            "或传服务名/'*' 浏览清单；再用 call_mcp_tool 执行）：\n"
+            "可用 MCP 服务（3 步调用：search_mcp_tools 找齐候选简介 → "
+            "describe_mcp_tool 查选中工具完整 Schema（可同轮并发）→ call_mcp_tool 执行）：\n"
             f"- {self.server_name} ({len(self._specs_by_name)} 个已开放工具): 邮箱账户、邮件列表检索、正文与附件读取、草稿读写"
         )
+
+    def _tool_summary_item(self, name: str) -> dict[str, str]:
+        return {"name": name, "server": self.server_name, "summary": self._short_summary(name)}
 
     def search_tools(self, raw_arguments: str) -> ToolResult:
         try:
@@ -319,35 +315,32 @@ class MCPToolBridge:
         if not isinstance(raw_query, str) or not raw_query.strip():
             raise ToolError("search_mcp_tools 需要提供非空关键词 query")
         query = raw_query.strip()
-        server_filter = parsed.get("server")
-        if server_filter is not None and not isinstance(server_filter, str):
+        raw_server = parsed.get("server")
+        if raw_server is not None and not isinstance(raw_server, str):
             raise ToolError("server 必须是字符串")
-        raw_limit = parsed.get("limit", 5)
-        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not 1 <= raw_limit <= 10:
-            raise ToolError("limit 必须是 1 到 10 之间的整数")
+        server_filter = raw_server.strip() or None if raw_server is not None else None
 
+        details = {"mcp_server": self.server_name, "activity": {"kind": "mcp_search", "query": query}}
         q_lower = query.lower()
-        if server_filter and server_filter.strip() and server_filter.strip().lower() != self.server_name.lower():
-            if not self._is_server_alias(server_filter.strip().lower()):
+        if server_filter and server_filter.lower() != self.server_name.lower():
+            if not self._is_server_alias(server_filter.lower()):
                 return ToolResult(
                     json.dumps({
-                        "mode": "search",
-                        "matches": [],
+                        "server_filter": server_filter,
+                        "total": 0,
+                        "tools": [],
                         "available_servers": [self.server_name],
-                        "hint": f"未找到 MCP 服务 {server_filter.strip()}，当前可用服务见 available_servers。",
+                        "hint": f"未找到 MCP 服务 {server_filter}，当前可用服务见 available_servers。",
                     }, ensure_ascii=False),
-                    {"mcp_server": self.server_name, "activity": {"kind": "mcp_search", "query": query}},
+                    details,
                 )
 
-        # 传服务名（如 mail / mcp-email-server）或 '*' 时返回紧凑一行清单，避免一次塞爆 Schema。
+        # 服务名、'*' 或关键词搜索统一返回全部匹配工具的紧凑 {name, server, summary} 清单（不截断、不含 Schema）。
         if self._is_server_alias(q_lower):
-            items = [
-                {"name": name, "server": self.server_name, "summary": self._short_summary(name)}
-                for name in sorted(self._specs_by_name)
-            ]
+            items = [self._tool_summary_item(name) for name in sorted(self._specs_by_name)]
             return ToolResult(
-                json.dumps({"mode": "list", "server": self.server_name, "tools": items}, ensure_ascii=False),
-                {"mcp_server": self.server_name, "activity": {"kind": "mcp_search", "query": query}},
+                json.dumps({"server_filter": server_filter, "total": len(items), "tools": items}, ensure_ascii=False),
+                details,
             )
 
         # 按空格/逗号/斜杠切词，并附加少量常见中文→英文映射。
@@ -378,30 +371,22 @@ class MCPToolBridge:
                 scored.append((score, name))
 
         scored.sort(key=lambda item: (-item[0], item[1]))
-        top = scored[:raw_limit]
-        if not top:
+        if not scored:
             return ToolResult(
                 json.dumps({
-                    "mode": "search",
-                    "matches": [],
+                    "server_filter": server_filter,
+                    "total": 0,
+                    "tools": [],
                     "available_servers": [self.server_name],
                     "hint": "未找到匹配工具，可尝试更短的英文动词（如 draft/list/content/account），或传 query='*' 浏览清单。",
                 }, ensure_ascii=False),
-                {"mcp_server": self.server_name, "activity": {"kind": "mcp_search", "query": query}},
+                details,
             )
 
-        matches = []
-        for _score, name in top:
-            fn = self._specs_by_name[name]["function"]
-            matches.append({
-                "name": name,
-                "server": self.server_name,
-                "description": fn.get("description", ""),
-                "parameters": fn.get("parameters", {}),
-            })
+        items = [self._tool_summary_item(name) for _score, name in scored]
         return ToolResult(
-            json.dumps({"mode": "search", "matches": matches}, ensure_ascii=False),
-            {"mcp_server": self.server_name, "activity": {"kind": "mcp_search", "query": query}},
+            json.dumps({"server_filter": server_filter, "total": len(items), "tools": items}, ensure_ascii=False),
+            details,
         )
 
     def describe_tool(self, raw_arguments: str) -> ToolResult:

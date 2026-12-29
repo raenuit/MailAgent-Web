@@ -1314,7 +1314,7 @@
       "id": "MCP01",
       "suite": "mcp",
       "category": "mcp_protocol",
-      "title": "渐进式披露：先 search_mcp_tools 搜索拿 Schema 再 call_mcp_tool，工具定义不膨胀",
+      "title": "渐进式披露：search_mcp_tools → describe_mcp_tool → call_mcp_tool，工具定义不膨胀",
       "turns": [
         {
           "q": "有哪些可用的邮箱账户？"
