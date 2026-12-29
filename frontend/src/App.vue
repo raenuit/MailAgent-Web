@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { Monitor, NotebookText, Plus, Sparkles, X } from '@lucide/vue'
+import { Mail, Monitor, NotebookText, Plus, Sparkles, X } from '@lucide/vue'
 import { getMcpStatus, type ConversationPage, type McpStatus } from './api/chat'
 import ChatPanel from './components/ChatPanel.vue'
 import ConversationList from './components/ConversationList.vue'
+import McpAccounts from './components/McpAccounts.vue'
 import MemoryManager from './components/MemoryManager.vue'
 import ModelSettings from './components/ModelSettings.vue'
 
 const menu = ref(false)
+const showAccounts = ref(false)
 const showSettings = ref(false)
 const showMemory = ref(false)
 const healthy = ref<boolean | null>(null)
@@ -73,6 +75,7 @@ onMounted(() => {
           @create="newConversation" @open="openConversation" @removed="onRemoved"/>
       </div>
       <nav aria-label="设置" class="settings-nav">
+        <button @click="menu = false; showAccounts = true"><Mail/> 邮箱账号</button>
         <button @click="menu = false; showSettings = true"><Sparkles/> AI 模型设置</button>
         <button class="muted" @click="menu = false; showMemory = true"><NotebookText/> 长期记忆</button>
       </nav>
@@ -89,6 +92,7 @@ onMounted(() => {
       @conversation-changed="onConversationChanged"/>
   </main>
 
+  <McpAccounts v-if="showAccounts" @close="showAccounts = false; void refreshStatus()"/>
   <MemoryManager v-if="showMemory" @close="showMemory = false"/>
   <ModelSettings v-if="showSettings" @close="showSettings = false; void refreshStatus()"/>
 </template>

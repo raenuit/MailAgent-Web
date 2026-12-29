@@ -12,7 +12,7 @@ from mailagent_desktop.memory.retrieval import MemoryChanged
 from mailagent_desktop.skills import SkillRegistry
 from mailagent_desktop.storage.secrets import CredentialError
 
-from . import history, settings
+from . import history, mcp_accounts, settings
 from .chat import ChatRun
 from .conversation import FollowUp
 from .history import HistoryConflict, HistoryScope, create_conversation
@@ -41,6 +41,77 @@ async def mcp_status(request: Request):
     if pool is None:
         return {"enabled": True, "connected": False, "tools": []}
     return pool.status()
+
+
+def _accounts_lock(request: Request) -> asyncio.Lock:
+    lock = getattr(request.app.state, "mcp_accounts_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        request.app.state.mcp_accounts_lock = lock
+    return lock
+
+
+AccountKey = Annotated[str, Path(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$")]
+
+
+@router.get("/mcp-accounts")
+async def get_mcp_accounts():
+    try:
+        return await mcp_accounts.list_accounts()
+    except mcp_accounts.MCPAccountError as exc:
+        raise HTTPException(exc.status_code, exc.message) from None
+
+
+@router.post("/mcp-accounts")
+async def add_mcp_account(request: Request):
+    # 手动解析原始请求体，防止 FastAPI 默认 422 响应回显含授权码的输入。
+    try:
+        payload = mcp_accounts.AccountCreateInput.model_validate_json(await request.body())
+    except ValueError:
+        raise HTTPException(422, "请检查邮箱地址、授权码、账号代号及 IMAP/SMTP 服务器设置。") from None
+    if getattr(request.app.state, "running_agents", None):
+        raise HTTPException(409, "当前有对话正在进行，请等回答完成后再添加邮箱。")
+    async with _accounts_lock(request):
+        try:
+            created = await mcp_accounts.add_account(payload)
+        except mcp_accounts.MCPAccountError as exc:
+            raise HTTPException(exc.status_code, exc.message) from None
+        pool: MCPBridgePool | None = getattr(request.app.state, "mcp_pool", None)
+        if pool is not None:
+            await pool.close()
+        return created
+
+
+@router.post("/mcp-accounts/{name}/test")
+async def test_mcp_account(name: AccountKey, request: Request):
+    try:
+        raw = await request.body()
+        body = mcp_accounts.AccountTestInput.model_validate_json(raw) if raw.strip() else mcp_accounts.AccountTestInput()
+    except ValueError:
+        raise HTTPException(422, "无效的测试类型。") from None
+    try:
+        return await mcp_accounts.test_account(name, role=body.role)
+    except mcp_accounts.MCPAccountError as exc:
+        raise HTTPException(exc.status_code, exc.message) from None
+
+
+@router.delete("/mcp-accounts/{name}")
+async def remove_mcp_account(
+    name: AccountKey,
+    request: Request,
+    revision: Annotated[int, Query(ge=1)],
+):
+    if getattr(request.app.state, "running_agents", None):
+        raise HTTPException(409, "当前有对话正在进行，请等回答完成后再解除绑定。")
+    async with _accounts_lock(request):
+        try:
+            removed = await mcp_accounts.remove_account(name, expected_revision=revision)
+        except mcp_accounts.MCPAccountError as exc:
+            raise HTTPException(exc.status_code, exc.message) from None
+        pool: MCPBridgePool | None = getattr(request.app.state, "mcp_pool", None)
+        if pool is not None:
+            await pool.close()
+        return removed
 
 
 @router.get("/settings")

@@ -42,6 +42,7 @@ async def lifespan(app: FastAPI):
         app.state.busy_conversations = {}
         app.state.deleting_conversations = set()
         app.state.mcp_pool = MCPBridgePool()
+        app.state.mcp_accounts_lock = asyncio.Lock()
         async with app.state.sessions() as session:
             await session.execute(text("SELECT 1 FROM model_settings LIMIT 1"))
         try:
