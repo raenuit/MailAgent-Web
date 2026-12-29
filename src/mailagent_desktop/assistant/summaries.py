@@ -94,12 +94,12 @@ async def _generate(client, inputs, run, *, tools=None):
         run.record_usage(usage, compression=True)
 
 
-# 统一按 Token 管理水位线：32K 先免费清理 → 36K 后台首次预热 → +6K 滚动刷新 → 48K 秒换热备摘要（保留 12K 原文）。
-PREWARM_TRIGGER_TOKENS = 36_000
+# 统一按 Token 管理水位线：64K 先免费清理 → 72K 后台首次预热 → +6K 滚动刷新 → 96K 秒换热备摘要（保留 12K 原文）。
+PREWARM_TRIGGER_TOKENS = 72_000
 PREWARM_STEP_TOKENS = 6_000
 PREWARM_WAIT_SECONDS = 6.0
 CACHE_RIDE_MULTIPLIER = 10
-COMPACT_TRIGGER_TOKENS = 48_000
+COMPACT_TRIGGER_TOKENS = 96_000
 RECENT_TARGET_TOKENS = 12_000
 SUMMARY_LIMIT_TOKENS = 2_500
 KEEP_RECENT_GROUPS = 2

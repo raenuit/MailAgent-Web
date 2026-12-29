@@ -320,7 +320,7 @@ defineExpose({ reset, restore, removed, busy })
     </header>
 
     <div class="toolbar">
-      <label><input v-model="compact" type="checkbox" :disabled="busy || paging"/> 长对话自动摘要（32K 清理 / 48K 压缩）</label>
+      <label><input v-model="compact" type="checkbox" :disabled="busy || paging"/> 长对话自动摘要（64K 清理 / 96K 压缩）</label>
       <label title="本轮不加载记忆，也不参与后续整理"><input v-model="ignoreMemory" type="checkbox" :disabled="busy || paging"/> 本轮忽略长期记忆</label>
       <button v-if="hasSummary" type="button" :disabled="busy || paging" @click="removeSummary">清除摘要</button>
     </div>

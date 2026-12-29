@@ -18,7 +18,11 @@ def window(length):
     return messages
 
 
-def test_clear_only_eligible_evidence_and_keep_locators():
+def test_clear_only_eligible_evidence_and_keep_locators(monkeypatch):
+    monkeypatch.setattr(context, "KEEP_BATCHES", 2)
+    monkeypatch.setattr(context, "INPUT_BYTES", 256 * 1024)
+    monkeypatch.setattr(context, "CLEAR_TRIGGER_TOKENS", 32_000)
+    monkeypatch.setattr(context, "CLEAR_MIN_TOKENS", 6_000)
     messages = window(51000)
     result = context.fit_context(messages, [])
     check_request(result, 1)
@@ -32,7 +36,11 @@ def test_clear_only_eligible_evidence_and_keep_locators():
     assert protected[3] == messages[3] and protected[5] != messages[5]
 
 
-def test_clear_requires_pressure_and_sufficient_savings():
+def test_clear_requires_pressure_and_sufficient_savings(monkeypatch):
+    monkeypatch.setattr(context, "KEEP_BATCHES", 2)
+    monkeypatch.setattr(context, "INPUT_BYTES", 256 * 1024)
+    monkeypatch.setattr(context, "CLEAR_TRIGGER_TOKENS", 32_000)
+    monkeypatch.setattr(context, "CLEAR_MIN_TOKENS", 6_000)
     messages = window(6000)
     assert context.fit_context(messages, []) is messages
     messages[-1]["content"] = "x" * 200000

@@ -4,7 +4,7 @@ import { LockKeyhole, Sparkles, X } from '@lucide/vue'
 
 const emit = defineEmits<{ close: [] }>()
 const presets = [
-  ['DeepSeek', 'https://api.deepseek.com', 'deepseek-chat'],
+  ['DeepSeek', 'https://api.deepseek.com', 'deepseek-flash'],
   ['OpenAI', 'https://api.openai.com/v1', 'gpt-4.1'],
   ['通义千问', 'https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus'],
   ['Gemini', 'https://generativelanguage.googleapis.com/v1beta/openai/', ''],

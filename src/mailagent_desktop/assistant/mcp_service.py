@@ -1,8 +1,8 @@
 """基于外部 MCP Server（Wh1isper/mcp-email-server）的 MailAgent 唯一对话入口。
 
 - 邮箱读取/搜索/草稿全部经由 MCPToolBridge（支持应用级常驻连接池与渐进式工具披露）；
-- 完整复用 Agent 主循环、HookRegistry 门禁、ContextManager（32K 粘性清理 / 48K 压缩）、
-  summaries（36K 异步预热 + KV Cache 蹭写）、L0 长期记忆、L1/L2 跨会话历史、load_skill 与 calculate。
+- 完整复用 Agent 主循环、HookRegistry 门禁、ContextManager（64K 粘性清理 / 96K 压缩）、
+  summaries（72K 异步预热 + KV Cache 蹭写）、L0 长期记忆、L1/L2 跨会话历史、load_skill 与 calculate。
 - 原信不再缓存到本地 SQLite；QQ 邮箱网页版无跨会话静态直达链接，回答时用主题/发件人/时间标识来源。
 """
 from __future__ import annotations

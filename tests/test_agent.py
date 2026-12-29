@@ -4,6 +4,7 @@ import json
 import pytest
 from openai.types.chat import ChatCompletion
 
+from mailagent_desktop.agent import context
 from mailagent_desktop.agent.agent import Agent
 from mailagent_desktop.agent.loop import MAX_TOOLS, MAX_TURNS
 from mailagent_desktop.agent.tools import ToolError, ToolResult
@@ -105,7 +106,7 @@ async def test_trim_whole_batches_and_reject_oversize(monkeypatch):
 
 async def test_oversized_latest_batch_stops_before_next_request():
     async def huge(call):
-        return ToolResult("x" * (256 * 1024), {})
+        return ToolResult("x" * context.INPUT_BYTES, {})
 
     client = MockModelClient(reply("lookup"))
     answer = await Agent(client, SPECS, huge).run(MESSAGES)

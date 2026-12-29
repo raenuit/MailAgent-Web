@@ -5,14 +5,15 @@ from mailagent_desktop.llm.client import check_request
 
 # 统一上下文治理预算单位：Token（无真实 usage 时按保守口径 3 UTF-8 字节 ≈ 1 Token 估算）。
 BYTES_PER_TOKEN = 3
-MAX_INPUT_TOKENS = 85_000
-CLEAR_TRIGGER_TOKENS = 32_000
-CLEAR_MIN_TOKENS = 6_000
-KEEP_BATCHES = 2
-# 底层 HTTP 请求序列化防爆上限（与 MAX_INPUT_TOKENS * 3 ≈ 256 KiB 对齐），用于工具字节分配与兜底硬裁剪。
-INPUT_BYTES = 256 * 1024
+MAX_INPUT_TOKENS = 116_000
+CLEAR_TRIGGER_TOKENS = 64_000
+CLEAR_MIN_TOKENS = 10_000
+KEEP_BATCHES = 5
+# 底层 HTTP 请求序列化防爆上限（与 MAX_INPUT_TOKENS * 3 ≈ 360 KiB 对齐），用于工具字节分配与兜底硬裁剪。
+INPUT_BYTES = 360 * 1024
+DEFAULT_INPUT_BYTES = INPUT_BYTES
 OUTPUT_TOKENS = 8192
-EXCLUDE_TOOLS = frozenset({"load_skill"})
+EXCLUDE_TOOLS = frozenset({"load_skill", "describe_mcp_tool"})
 CLEARED_PREFIX = "[cleared]"
 CLEARED_READ_NOTICE = "[cleared] 早期邮件正文已清理，如需核实请用 ref 重新 read_mail。"
 CLEARED_SEARCH_NOTICE = "[cleared] 早期搜索预览已清理，如需核实请用 ref 读取正文。"
@@ -173,7 +174,7 @@ def clear_tools(messages, size, protected, *, token_count=None, sticky_indices=(
     # 2. 双闸门评估（统一 Token 口径）：取真实上报与本地估算的较大值，防止新增大消息被旧水位掩盖。
     estimated_tokens = estimate_tokens(size)
     current_tokens = max(token_count, estimated_tokens) if token_count is not None else estimated_tokens
-    max_tokens = estimate_tokens(INPUT_BYTES) if INPUT_BYTES != 256 * 1024 else MAX_INPUT_TOKENS
+    max_tokens = estimate_tokens(INPUT_BYTES) if INPUT_BYTES != DEFAULT_INPUT_BYTES else MAX_INPUT_TOKENS
     under_pressure = current_tokens >= clear_trigger_tokens or size > INPUT_BYTES
     if under_pressure and keep_batches >= 0:
         eligible_batches = batches[:-keep_batches] if keep_batches else batches

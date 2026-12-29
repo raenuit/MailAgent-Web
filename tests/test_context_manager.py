@@ -22,6 +22,8 @@ def test_clear_tools_sticky_exclude_parallel_and_token_trigger(monkeypatch):
         {"role": "user", "content": "q"},
         {"role": "assistant", "tool_calls": [{"id": "s1", "function": {"name": "load_skill"}}]},
         {"role": "tool", "tool_call_id": "s1", "content": "【内置技能】" + "x" * 1000},
+        {"role": "assistant", "tool_calls": [{"id": "d1", "function": {"name": "describe_mcp_tool"}}]},
+        {"role": "tool", "tool_call_id": "d1", "content": '{"name":"list_emails_metadata","parameters":{"type":"object"}}' + " " * 600},
         {"role": "assistant", "tool_calls": [{"id": "r1", "function": {"name": "read_mail"}}]},
         {"role": "tool", "tool_call_id": "r1", "content": json.dumps({"cite": 1, "ref": "M1", "body": "a" * 500})},
         {"role": "assistant", "tool_calls": [{"id": "g1", "function": {"name": "call_mcp_tool"}}]},
@@ -30,17 +32,19 @@ def test_clear_tools_sticky_exclude_parallel_and_token_trigger(monkeypatch):
         *[{"role": "tool", "tool_call_id": f"p{k}", "content": "b" * 200} for k in range(4)],
     ]
     assert context.clear_tools(msgs, 5000, set(), token_count=1000) is msgs
+    assert context.clear_tools(msgs, 5000, set(), token_count=50_000, keep_batches=1) is msgs
     cleared = {}
-    out = context.clear_tools(msgs, 5000, set(), token_count=50_000, keep_batches=1, cleared_out=cleared)
+    out = context.clear_tools(msgs, 5000, set(), token_count=80_000, keep_batches=1, cleared_out=cleared)
     assert out[3] == msgs[3]
-    assert "body" not in json.loads(out[5]["content"])
-    assert json.loads(out[5]["content"])["ref"] == "M1"
-    assert out[7]["content"] == context.CLEARED_GENERIC
-    assert out[9:] == msgs[9:]
-    assert set(cleared) == {5, 7}
-    sticky = context.clear_tools(msgs, 100, set(), token_count=10, sticky_indices={5, 7})
-    assert "body" not in json.loads(sticky[5]["content"])
-    assert sticky[7]["content"] == context.CLEARED_GENERIC
+    assert out[5] == msgs[5]
+    assert "body" not in json.loads(out[7]["content"])
+    assert json.loads(out[7]["content"])["ref"] == "M1"
+    assert out[9]["content"] == context.CLEARED_GENERIC
+    assert out[11:] == msgs[11:]
+    assert set(cleared) == {7, 9}
+    sticky = context.clear_tools(msgs, 100, set(), token_count=10, sticky_indices={7, 9})
+    assert "body" not in json.loads(sticky[7]["content"])
+    assert sticky[9]["content"] == context.CLEARED_GENERIC
 
 
 def test_plan_context_cut_never_splits_tool_pairs_or_amnesia_loop():
