@@ -20,6 +20,8 @@ from .history import HistoryConflict, HistoryScope, create_conversation
 from .tools import mail_tools
 from .tools.writing import WritingRequest, WritingError
 from .batch_writing import BatchRequest
+from .mcp_client import mcp_mode_enabled
+from .mcp_service import ask_mail_mcp
 from .service import Summary, SummaryRequest, ask_mail, summarize
 
 router = APIRouter(prefix="/api/assistant")
@@ -198,9 +200,12 @@ async def remove_conversation(request: Request, key: ConversationKey):
 
 async def _answer(sessions, data: Question, run: ChatRun, skills: SkillRegistry):
     try:
-        answer = await ask_mail(sessions, data.account_ids, data.question, run=run, follow=data.follow,
-                                skills=skills, writing=data.writing, selected_draft=data.selected_draft,
-                                selected_mail=data.selected_mail)
+        if mcp_mode_enabled() and not data.writing:
+            answer = await ask_mail_mcp(sessions, data.account_ids, data.question, run=run)
+        else:
+            answer = await ask_mail(sessions, data.account_ids, data.question, run=run, follow=data.follow,
+                                    skills=skills, writing=data.writing, selected_draft=data.selected_draft,
+                                    selected_mail=data.selected_mail)
         if answer.status == "limit":
             run.emit("error", message=answer.text, code="limit")
             return
