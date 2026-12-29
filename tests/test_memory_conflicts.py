@@ -2,16 +2,15 @@ import asyncio
 
 import pytest
 
-from test_memory_retrieval import MEM
-from test_summary import inbox
+from mcp_helpers import MEM, mcp_env  # noqa: F401
 
 pytestmark = pytest.mark.anyio
 OLD = dict(category="preference", title="工作地点", content="我偏好南京的岗位")
 NEW = dict(category="preference", title="工作地点", content="我偏好苏州的岗位")
 
 
-async def test_manual_duplicate_including_concurrent_requests(inbox):
-    client, _, _ = inbox
+async def test_manual_duplicate_including_concurrent_requests(mcp_env):
+    client, _, _, _ = mcp_env
     variants = ["我喜欢  Python", "我喜欢 Python。"]
     results = await asyncio.gather(*(client.post(MEM, json={**OLD, "content": v}) for v in variants))
     assert sorted(r.status_code for r in results) == [201, 409]

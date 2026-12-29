@@ -2,13 +2,12 @@
 from typing import Literal
 
 from pydantic import Field
-from sqlalchemy import delete, text, update
+from sqlalchemy import text, update
 
 from mailagent_desktop.assistant.models import ChatTurn
 from mailagent_desktop.storage.database import utc_now
 from .matching import content_key
-from .models import Memory, StyleSample
-from .style_samples import MIN_STYLE_SAMPLES
+from .models import Memory
 
 from . import repository as repo
 from .analyzer import Strict
@@ -95,9 +94,6 @@ async def decide(jobs, run, decision):
                 await apply(db, run.inputs, selected)
             if run.inputs.turns:
                 await db.execute(update(ChatTurn).where(ChatTurn.id.in_(run.inputs.ids)).values(dreamed_at=utc_now()))
-            if len(run.inputs.style_ids) >= MIN_STYLE_SAMPLES:
-                # 已完成归纳审核的对照样本立即从本地删除，避免长期囤积邮件正文密文。
-                await db.execute(delete(StyleSample).where(StyleSample.id.in_(run.inputs.style_ids)))
     except BaseException:
         run.status = "review"
         raise
@@ -106,17 +102,15 @@ async def decide(jobs, run, decision):
     run.inputs = None
     run.proposals.clear()
     run.evidence.clear()
-    run.style_evidence.clear()
 
 
 async def describe(jobs):
     run = jobs.run
     if not run:
         return {"status": "idle"}
-    analyzed_styles = len(run.inputs.style_samples) if (run.inputs and len(run.inputs.style_samples) >= MIN_STYLE_SAMPLES) else 0
     result = dict(id=run.id, status=run.status, message=run.message, completed=run.completed,
                   total=run.total, calls=run.calls, tokens=run.tokens, missing_usage=run.missing_usage,
-                  count=len(run.inputs.turns) if run.inputs else 0, style_count=analyzed_styles)
+                  count=len(run.inputs.turns) if run.inputs else 0)
     if run.status == "review":
         inputs = run.inputs
         try:
@@ -128,14 +122,10 @@ async def describe(jobs):
             return await describe(jobs)
         memories = {r.id: r for r in inputs.records}
         dates = {t.id: t.created for t in inputs.turns}
-        style_dates = {s.id: s.created for s in inputs.style_samples}
         result["items"] = [
             dict(
                 op=p.op, draft=p.draft, reason=p.reason, originals=[memories[k] for k in p.targets],
-                sources=[
-                    *[dict(id=k, kind="turn", time=dates[k], quotes=run.evidence[k]) for k in p.evidence],
-                    *[dict(id=k, kind="style", time=style_dates[k], quotes=run.style_evidence[k]) for k in p.style_evidence],
-                ],
+                sources=[dict(id=k, kind="turn", time=dates[k], quotes=run.evidence[k]) for k in p.evidence],
             )
             for p in run.proposals]
     return result

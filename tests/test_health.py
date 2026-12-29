@@ -56,7 +56,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 try:
                     with HTTP.open(url + "api/status", timeout=2) as response:
                         assert response.status == 200
-                        assert json.load(response) == {"status": "ok", "app": "MailAgent Desktop"}
+                        assert json.load(response) == {"status": "ok", "app": "MailAgent MCP", "mode": "mcp"}
                     break
                 except URLError:
                     time.sleep(0.05)
@@ -64,10 +64,10 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 pytest.fail("服务未成功启动")
             with HTTP.open(url, timeout=2) as response:
                 assert response.headers.get_content_type() == "text/html"
-                assert "MailAgent Desktop" in response.read().decode()
+                assert "MailAgent" in response.read().decode()
         finally:
             process.terminate()
             output, _ = process.communicate(timeout=5)
-        assert (tmp_path / "mailagent.sqlite3").is_file()
+        assert (tmp_path / "mailagent_mcp.sqlite3").is_file()
         assert [line for line in output.splitlines() if line.startswith("OPEN ")] == ["OPEN " + url] * int(automatic)
         assert "#ticket=" not in output

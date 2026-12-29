@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Integer, LargeBinary, Text
+from sqlalchemy import CheckConstraint, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from mailagent_desktop.storage.database import Base, UTCText, utc_now
@@ -33,19 +33,3 @@ class MemorySettings(Base):
     enabled: Mapped[bool]
     confirmed_base_url: Mapped[str | None] = mapped_column(Text)
     revision: Mapped[int]
-
-
-class StyleSample(Base):
-    """AI 初稿与最终发送终稿的加密对照样本；经 Dreaming 审核后删除。"""
-    __tablename__ = "style_samples"
-    __table_args__ = ({"sqlite_autoincrement": True},)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    draft_id: Mapped[str] = mapped_column(Text, unique=True, index=True)
-    account_id: Mapped[int] = mapped_column(ForeignKey("email_accounts.id", ondelete="CASCADE"))
-    is_reply: Mapped[bool] = mapped_column(Boolean)
-    initial_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
-    final_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
-    ready_at: Mapped[datetime | None] = mapped_column(UTCText)
-    created_at: Mapped[datetime] = mapped_column(UTCText, default=utc_now)
-    dreamed_at: Mapped[datetime | None] = mapped_column(UTCText)

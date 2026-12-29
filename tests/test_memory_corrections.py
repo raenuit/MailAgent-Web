@@ -8,10 +8,7 @@ from mailagent_desktop.llm.mock import MockModelClient
 from mailagent_desktop.memory.repository import memory_message
 from mailagent_desktop.memory.retrieval import Snapshot
 from mailagent_desktop.memory.schemas import MemoryRecord
-from test_chat import URL, frames
-from test_conversation import ask, create
-from test_memory_retrieval import MEM, PREF, enable
-from test_summary import inbox, reply
+from mcp_helpers import MEM, PREF, URL, ask_payload, create_conv, enable_memory, frames, mcp_env, reply  # noqa: F401
 
 
 def notices(messages):
@@ -19,17 +16,16 @@ def notices(messages):
 
 
 @pytest.mark.anyio
-async def test_updates_rebuilt_for_each_chat(inbox):
-    client, _, factory = inbox
-    await enable(client)
-    a, b = await create(client), await create(client)
-    models = [MockModelClient(reply()) for _ in range(8)]
+async def test_updates_rebuilt_for_each_chat(mcp_env):
+    client, _, factory, _ = mcp_env
+    await enable_memory(client)
+    a, b = await create_conv(client), await create_conv(client)
+    models = [MockModelClient(reply("ok")) for _ in range(8)]
     factory.side_effect = models
     previous = {}
 
     async def send(key, index, ignore=False):
-        data = ask(key, f"问题{index}", previous.get(key), index+1)
-        data["follow"]["ignore_memory"] = ignore
+        data = ask_payload(key, f"问题{index}", previous.get(key), index + 1, ignore_memory=ignore)
         events = dict(frames(await client.post(URL, json=data)))
         previous[key] = events["done"]["turn_id"]
         return models[index].requests[0]["messages"]
@@ -45,7 +41,7 @@ async def test_updates_rebuilt_for_each_chat(inbox):
                 messages = await send(key, index)
                 assert messages[-2] == notices(messages)[0]
                 assert "苏州" in messages[-2]["content"] and PREF["content"] not in str(messages)
-            assert not notices(await send(await create(client), 4))
+            assert not notices(await send(await create_conv(client), 4))
     changed = await send(a, 5)
     assert len(notices(changed)) == 1 and "成都" in changed[-2]["content"]
     assert "苏州" not in str(changed)
@@ -58,8 +54,7 @@ async def test_updates_rebuilt_for_each_chat(inbox):
 
 def test_boundary_summary_and_trimming(monkeypatch):
     now = datetime(2026, 1, 1)
-    old, new = [SavedTurn(i, "q", "a", str(i), (), now + timedelta(days=i))
-                for i in (-1, 1)]
+    old, new = [SavedTurn(i, "q", "a", str(i), now + timedelta(days=i)) for i in (-1, 1)]
     record = MemoryRecord(id=1, title="地点", category="preference", content="苏州",
                           revision=2, source="manual", created_at=old.created_at, updated_at=now)
     snapshot = Snapshot(memory_message([record]), 1, (record,))

@@ -47,7 +47,6 @@ def encode(data):
 
 
 def batches(turns):
-    # 同一会话的相邻轮次尽量在一起，分界通过 session 编号显式标出。
     groups = {}
     for turn in turns:
         groups.setdefault(turn.conversation, []).append(turn)
@@ -68,7 +67,6 @@ def batches(turns):
 
 async def request(sessions, run: Run, system, data, schema):
     inputs = run.inputs
-    ids = frozenset().union(*inputs.accounts.values(), {s.account_id for s in inputs.style_samples})
     base_messages = [{"role": "system", "content": system}, {"role": "user", "content": encode(data)}]
     last_err: Exception | None = None
     for attempt in range(2):
@@ -81,7 +79,7 @@ async def request(sessions, run: Run, system, data, schema):
             *base_messages,
             {"role": "user", "content": "上一次输出未通过 JSON 结构校验，请严格只输出符合示例字段与类型的 JSON 对象，不加代码围栏。"},
         ]
-        async with authorized_client(sessions, ids, memory_scope=inputs.consent) as model:
+        async with authorized_client(sessions, memory_scope=inputs.consent) as model:
             response = await model.chat(messages, tools=None, max_tokens=4096)
         usage = read_usage(response.usage)
         if usage:
@@ -111,13 +109,11 @@ async def analyze(sessions, run: Run, *, reserve_calls: int = 0):
     work = list(batches(run.inputs.turns))
     budget = MAX_CALLS - 1 - reserve_calls
     if len(work) > budget:
-        # 只审核能完整分析的批次，余下轮次仍为待处理。
         from dataclasses import replace
         work = work[:max(0, budget)]
         ids = {r["turn_id"] for batch in work for r in batch}
         turns = tuple(t for t in run.inputs.turns if t.id in ids)
-        accounts = {t.conversation: run.inputs.accounts[t.conversation] for t in turns}
-        run.inputs = replace(run.inputs, turns=turns, accounts=accounts)
+        run.inputs = replace(run.inputs, turns=turns)
     run.total += len(work)
     slots = asyncio.Semaphore(WIDTH)
 

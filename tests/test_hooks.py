@@ -15,10 +15,10 @@ from mailagent_desktop.agent.hooks import (
 )
 from mailagent_desktop.agent.loop import MAX_TURNS
 from mailagent_desktop.agent.tools import ToolResult
-from mailagent_desktop.assistant.hooks import build_mail_hooks
-from mailagent_desktop.assistant.tools.load_skill import SkillSession
+from mailagent_desktop.assistant.mcp_client import CALL_TOOL_NAME
+from mailagent_desktop.assistant.mcp_service import build_mcp_hooks
 from mailagent_desktop.llm.mock import MockModelClient
-from mailagent_desktop.skills import SkillRegistry
+from mcp_helpers import make_fake_bridge
 
 pytestmark = pytest.mark.anyio
 SPECS = [
@@ -36,6 +36,17 @@ def reply(*names, text=None):
         "choices": [{"index": 0, "finish_reason": "tool_calls" if calls else "stop",
                      "message": {"role": "assistant", "content": text, "tool_calls": calls or None}}],
     })
+
+
+def _tool_call(name: str, payload: dict | str):
+    args = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    return ChatCompletion.model_validate({
+        "id": "mock", "model": "mock", "object": "chat.completion", "created": 1,
+        "choices": [{"index": 0, "finish_reason": "tool_calls",
+                     "message": {"role": "assistant", "content": None,
+                                 "tool_calls": [{"id": "c0", "type": "function",
+                                                 "function": {"name": name, "arguments": args}}]}}],
+    }).choices[0].message.tool_calls[0]
 
 
 async def test_pre_tool_deny_skips_execute_and_guides_model():
@@ -133,79 +144,27 @@ async def test_stop_does_not_run_on_final_turn():
     assert called == []
 
 
-async def test_build_mail_hooks_skill_gate_and_draft_exemptions():
-    class DummyScope:
-        listed = set()
-        read = set()
-
-        async def check_access(self):
-            return None
-
-    skill_session = SkillSession(SkillRegistry([]))
-    hooks = build_mail_hooks(scope=DummyScope(), skill_session=skill_session, drafts=object())
-
-    def make_call(name):
-        return reply(name).choices[0].message.tool_calls[0]
-
-    assert (await hooks.run_pre_tool(make_call("search_mail"))).action == "allow"
-    assert (await hooks.run_pre_tool(make_call("save_draft"))).action == "allow"
-    assert (await hooks.run_pre_tool(make_call("analyze_emails"))).action == "allow"
-    denied = await hooks.run_pre_tool(make_call("calculate"))
-    assert denied.action == "allow"  # 未处于 writing/batch 模式
-    strict_hooks = build_mail_hooks(scope=DummyScope(), skill_session=skill_session, writing=object())
-    assert (await strict_hooks.run_pre_tool(make_call("calculate"))).action == "deny"
-    assert (await strict_hooks.run_pre_tool(make_call("save_draft"))).action == "deny"
-
-
-def _tool_call(name: str, payload: dict | str):
-    args = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
-    return ChatCompletion.model_validate({
-        "id": "mock", "model": "mock", "object": "chat.completion", "created": 1,
-        "choices": [{"index": 0, "finish_reason": "tool_calls",
-                     "message": {"role": "assistant", "content": None,
-                                 "tool_calls": [{"id": "c0", "type": "function",
-                                                 "function": {"name": name, "arguments": args}}]}}],
-    }).choices[0].message.tool_calls[0]
-
-
-class _DummyScope:
-    def __init__(self, read=(), listed=()):
-        self.read = set(read)
-        self.listed = set(listed)
-
-    async def check_access(self):
-        return None
-
-
-async def test_draft_secret_guard_blocks_credentials_only():
-    hooks = build_mail_hooks(scope=_DummyScope(), skill_session=SkillSession(SkillRegistry([])), drafts=object())
-    bad_auth = _tool_call("save_draft", {"version": 0, "subject": "授权", "body": "我的授权码是 abcd1234efgh"})
-    bad_key = _tool_call("save_draft", {"version": 0, "subject": "sk-1234567890abcdef", "body": "附件见下"})
-    normal = _tool_call("save_draft", {"version": 0, "subject": "密码问题", "body": "请问密码如何重置？不要忘记更新"})
-    malformed = _tool_call("save_draft", "{not-json")
+async def test_mcp_draft_secret_guard_blocks_credentials_only():
+    hooks = build_mcp_hooks(make_fake_bridge())
+    bad_auth = _tool_call("save_draft", {"subject": "授权", "body": "我的授权码是 abcd1234efgh"})
+    bad_wrapped = _tool_call(CALL_TOOL_NAME, {
+        "name": "save_draft",
+        "arguments": {"subject": "sk-1234567890abcdef", "body": "附件见下"},
+    })
+    normal = _tool_call("save_draft", {"subject": "密码问题", "body": "请问密码如何重置？不要忘记更新"})
 
     assert (await hooks.run_pre_tool(bad_auth)).action == "deny"
-    assert (await hooks.run_pre_tool(bad_key)).action == "deny"
+    assert (await hooks.run_pre_tool(bad_wrapped)).action == "deny"
     assert (await hooks.run_pre_tool(normal)).action == "allow"
-    assert (await hooks.run_pre_tool(malformed)).action == "allow"
 
 
-async def test_reply_requires_read_mail_respects_prior_and_edits():
-    ref = "M0123456789abcdef"
-    skill_session = SkillSession(SkillRegistry([]))
-    unread_hooks = build_mail_hooks(scope=_DummyScope(), skill_session=skill_session, drafts=object())
-    call_new = _tool_call("save_draft", {"version": 0, "original_ref": ref, "subject": "回复", "body": "好的"})
-    call_edit = _tool_call("save_draft", {"version": 1, "original_ref": ref, "subject": "回复", "body": "改短"})
-
+async def test_mcp_reply_requires_read_mail_respects_prior_state():
+    bridge = make_fake_bridge()
+    call_new = _tool_call("save_draft", {"subject": "回复", "body": "好的", "in_reply_to": "<m1@test>"})
+    unread_hooks = build_mcp_hooks(bridge)
     assert (await unread_hooks.run_pre_tool(call_new)).action == "deny"
-    assert (await unread_hooks.run_pre_tool(call_edit)).action == "allow"
 
-    curr_hooks = build_mail_hooks(scope=_DummyScope(read={ref}), skill_session=skill_session, drafts=object())
-    assert (await curr_hooks.run_pre_tool(call_new)).action == "allow"
-
-    prior_hooks = build_mail_hooks(
-        scope=_DummyScope(), skill_session=skill_session, drafts=object(), prior_read_refs=frozenset({ref}),
-    )
+    prior_hooks = build_mcp_hooks(bridge, prior_has_read_content=True)
     assert (await prior_hooks.run_pre_tool(call_new)).action == "allow"
 
 
@@ -214,17 +173,16 @@ async def test_reply_requires_read_mail_respects_prior_and_edits():
     ("邮件已成功发送。", True),
     ("我已将邮件发送给对方。", True),
     ("草稿已保存到本机，尚未发送。", False),
-    ("无法替您发送邮件，请点击「核对发送」。", False),
+    ("无法替您发送邮件。", False),
     ("HR 已发送面试邀请，请注意查收。", False),
     ("对方邮件已发出。", False),
     ("若邮件已发出请忽略。", False),
     ("确认是否已发送？", False),
 ])
 async def test_no_fake_send_stop_hook(text, should_block):
-    hooks = build_mail_hooks(scope=_DummyScope(), skill_session=SkillSession(SkillRegistry([])), drafts=object())
-    # 标记草稿已保存，单独测试 no_fake_send，避免触发 no_fake_draft_saved。
-    save_call = _tool_call("save_draft", {"version": 0, "subject": "主题", "body": "正文"})
-    await hooks.run_post_tool(save_call, ToolResult("{}", {"draft_id": "d1", "version": 1}), "done")
+    hooks = build_mcp_hooks(make_fake_bridge())
+    save_call = _tool_call("save_draft", {"subject": "主题", "body": "正文"})
+    await hooks.run_post_tool(save_call, ToolResult("{}", {"draft_saved": True}), "done")
     decision = await hooks.run_stop(text, stop_hook_active=False)
     assert (decision.action == "block") is should_block
     if should_block:
@@ -244,31 +202,29 @@ async def test_no_fake_send_stop_hook(text, should_block):
     ("若草稿已保存请忽略。", False),
 ])
 async def test_no_fake_draft_saved_stop_hook(text, should_block):
-    hooks = build_mail_hooks(scope=_DummyScope(), skill_session=SkillSession(SkillRegistry([])), drafts=object())
+    hooks = build_mcp_hooks(make_fake_bridge())
     decision = await hooks.run_stop(text, stop_hook_active=False)
     assert (decision.action == "block") is should_block
     assert (await hooks.run_stop(text, stop_hook_active=True)).action == "allow"
 
-    save_call = _tool_call("save_draft", {"version": 0, "subject": "主题", "body": "正文"})
-    await hooks.run_post_tool(save_call, ToolResult("{}", {"draft_id": "d1", "version": 1}), "done")
+    save_call = _tool_call("save_draft", {"subject": "主题", "body": "正文"})
+    await hooks.run_post_tool(save_call, ToolResult("{}", {"draft_saved": True}), "done")
     assert (await hooks.run_stop("草稿已保存到本机，请核对。", stop_hook_active=False)).action == "allow"
 
 
-async def test_search_dedup_only_blocks_succeeded_non_cursor_repeats():
-    hooks = build_mail_hooks(scope=_DummyScope(), skill_session=SkillSession(SkillRegistry([])), drafts=object())
-    first = _tool_call("search_mail", {"q": "发票"})
-    same_defaults = _tool_call("search_mail", {"q": "发票", "sender": "", "limit": 20})
-    different = _tool_call("search_mail", {"q": "发票", "limit": 50})
-    cursor_call = _tool_call("search_mail", {"cursor": "P0123456789abcdef"})
+async def test_mcp_search_dedup_only_blocks_succeeded_repeats():
+    hooks = build_mcp_hooks(make_fake_bridge())
+    first = _tool_call("list_emails_metadata", {"account_name": "qq", "subject": "发票"})
+    wrapped = _tool_call(CALL_TOOL_NAME, {
+        "name": "list_emails_metadata",
+        "arguments": {"subject": "发票", "account_name": "qq"},
+    })
+    different = _tool_call("list_emails_metadata", {"account_name": "qq", "subject": "发票", "page": 2})
 
     assert (await hooks.run_pre_tool(first)).action == "allow"
-    # 失败查询不记入已执行集合，允许重试。
     await hooks.run_post_tool(first, ToolResult("err", {}), "error")
-    assert (await hooks.run_pre_tool(same_defaults)).action == "allow"
+    assert (await hooks.run_pre_tool(wrapped)).action == "allow"
 
     await hooks.run_post_tool(first, ToolResult("{}", {}), "done")
-    assert (await hooks.run_pre_tool(same_defaults)).action == "deny"
+    assert (await hooks.run_pre_tool(wrapped)).action == "deny"
     assert (await hooks.run_pre_tool(different)).action == "allow"
-    assert (await hooks.run_pre_tool(cursor_call)).action == "allow"
-    await hooks.run_post_tool(cursor_call, ToolResult("{}", {}), "done")
-    assert (await hooks.run_pre_tool(cursor_call)).action == "allow"

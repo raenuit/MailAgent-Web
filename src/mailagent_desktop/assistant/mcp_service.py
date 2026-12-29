@@ -1,14 +1,12 @@
-"""基于外部 MCP Server（Wh1isper/mcp-email-server）的 MailAgent 对话入口。
+"""基于外部 MCP Server（Wh1isper/mcp-email-server）的 MailAgent 唯一对话入口。
 
-当 MAILAGENT_MCP_ENABLED=1 时启用：
-- 邮箱读取/搜索/草稿经由 MCPToolBridge（支持应用级常驻连接池与渐进式工具披露）；
+- 邮箱读取/搜索/草稿全部经由 MCPToolBridge（支持应用级常驻连接池与渐进式工具披露）；
 - 完整复用 Agent 主循环、HookRegistry 门禁、ContextManager（32K 粘性清理 / 48K 压缩）、
   summaries（36K 异步预热 + KV Cache 蹭写）、L0 长期记忆、L1/L2 跨会话历史、load_skill 与 calculate。
-- 原信引用卡片暂不绑定本地 Email 表；QQ 邮箱网页版无跨会话静态直达链接，回答时用主题/发件人/时间标识来源。
+- 原信不再缓存到本地 SQLite；QQ 邮箱网页版无跨会话静态直达链接，回答时用主题/发件人/时间标识来源。
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
 from contextlib import nullcontext
 from datetime import date
 import json
@@ -54,9 +52,10 @@ from .mcp_client import (
     mcp_progressive_enabled,
     open_mcp_bridge,
 )
-from .settings import authorized_client
+from .models import ModelSettings
+from .settings import authorized_client, authorized_settings
 from .summaries import compact_context, schedule_prewarm
-from .tools import calculate, history_index, load_skill, mail_tools
+from .tools import calculate, history_index, load_skill
 
 _DRAFT_TOOL_NAMES = frozenset({"save_draft", "update_draft"})
 _HISTORY_TOOL_NAMES = frozenset({"list_conversations", "search_history", "read_history"})
@@ -72,6 +71,21 @@ MCP_SYSTEM_PROMPT = """你是个人邮箱助手，当前通过标准 MCP 协议�
 5. 若当前工具清单中没有发送/删除工具，则明确告知你无权直接发信或删除，禁止声称已替用户发送。
 6. 标注来源时写清邮件主题、发件人与日期（不要输出内部 ID 或伪造网页直达链接）。
 7. 用中文纯文本简洁回答，区分已核实正文与仅看摘要的结果，不泄露密钥、密码或授权码。"""
+
+
+class MCPRunScope:
+    """一次 MCP 对话的轻量配置版本与日期作用域（替代旧本地 MailTools）。"""
+
+    def __init__(self, sessions, revision: str):
+        self._sessions = sessions
+        self.revision = revision
+        self.today = date.today()
+
+    async def check_access(self) -> None:
+        async with self._sessions() as db:
+            current = await db.scalar(authorized_settings().with_only_columns(ModelSettings.revision))
+            if current != self.revision:
+                raise PermissionError("模型配置已变更，请重新发起任务")
 
 
 def _unwrap_target_call(call) -> tuple[str, dict | None]:
@@ -256,9 +270,10 @@ async def run_mcp_agent(
     check_access=None,
     progressive: bool | None = None,
     sessions=None,
-    scope=None,
+    scope: MCPRunScope | None = None,
     follow: conversation.FollowUp | None = None,
     skills: SkillRegistry | None = None,
+    pre_resolved: bool = False,
 ) -> Answer:
     use_progressive = mcp_progressive_enabled() if progressive is None else progressive
     registry = skills if skills is not None else SkillRegistry()
@@ -283,16 +298,17 @@ async def run_mcp_agent(
     )
     mcp_catalog = f"\n{bridge.tool_catalog_prompt()}\n" if use_progressive else ""
     base_system = f"{MCP_SYSTEM_PROMPT}\n{send_note}{mcp_catalog}"
-    static_system = build_static_system(base_system, catalog_prompt, "", multi_turn=bool(follow))
+    static_system = build_static_system(base_system, catalog_prompt, multi_turn=bool(follow))
 
     loaded = None
     snapshot = None
     if follow and sessions and scope:
-        if not run or scope.excluded_ids:
-            raise PermissionError("会话的邮箱范围已变更")
-        turns = await conversation.resolve(sessions, scope, follow, question, run)
-        if isinstance(turns, str):
-            return Answer(turns, 0, 0, "done")
+        if not run:
+            raise RuntimeError("多轮 MCP 对话需要 ChatRun")
+        if not pre_resolved:
+            turns = await conversation.resolve(sessions, scope, follow, question, run)
+            if isinstance(turns, str):
+                return Answer(turns, 0, 0, "done")
         snapshot = None if follow.ignore_memory else await load_snapshot(sessions, scope.revision)
         loaded = await ContextManager.load(
             sessions, scope, follow.conversation_id,
@@ -301,7 +317,7 @@ async def run_mcp_agent(
             request_id=follow.request_id,
         )
         if follow.compact:
-            access = HistoryScope(scope.account_ids, scope.revision)
+            access = HistoryScope(scope.revision)
             loaded = await compact_context(
                 sessions, access, follow, loaded, scope, client, run,
                 static_system=static_system, tools=tools,
@@ -317,7 +333,6 @@ async def run_mcp_agent(
         memory_message=snapshot.message if (snapshot and snapshot.message) else None,
         memory_records=snapshot.records if (snapshot and snapshot.message) else (),
         has_prior_context=bool(loaded and (loaded.messages or loaded.anchor_message)),
-        multi_turn=bool(follow),
         gap=loaded.gap if loaded else False,
         compact_enabled=bool(follow and follow.compact),
     )
@@ -385,7 +400,13 @@ async def run_mcp_agent(
     )
 
     if run and answer.status == "done":
-        run.coverage = {"mode": "mcp", "server": bridge.server_name, "tools": len(bridge.tools)}
+        run.coverage = {
+            "mode": "mcp",
+            "server": bridge.server_name,
+            "tools": len(bridge.tools),
+            "errors": run.errors,
+            "succeeded_tools": run.tool_successes,
+        }
         if follow and sessions and scope and loaded is not None:
             context_write = dict(
                 expected_generation=loaded.generation,
@@ -394,8 +415,6 @@ async def run_mcp_agent(
                 cleared_seqs=agent.cleared_seqs,
                 cleared_tool_ids=agent.cleared_tool_ids,
                 last_prompt_tokens=agent.last_prompt_tokens,
-                new_citations=[],
-                next_cite=scope.next_cite,
             )
             await conversation.commit(
                 sessions, scope, follow, question.strip(), answer.text, run,
@@ -404,7 +423,7 @@ async def run_mcp_agent(
             if follow.compact and not run.stopping:
                 schedule_prewarm(
                     sessions,
-                    HistoryScope(scope.account_ids, scope.revision),
+                    HistoryScope(scope.revision),
                     follow.conversation_id,
                     current_tokens=agent.last_prompt_tokens,
                     static_system=static_system,
@@ -415,7 +434,6 @@ async def run_mcp_agent(
 
 async def ask_mail_mcp(
     sessions,
-    selected_ids: Iterable[int],
     question: str,
     *,
     run: ChatRun | None = None,
@@ -428,25 +446,41 @@ async def ask_mail_mcp(
 ) -> Answer:
     if not question.strip():
         raise ValueError("问题不能为空")
-    async with mail_tools(sessions, selected_ids) as scope:
-        async with authorized_client(sessions, scope.account_ids) as client:
-            await scope.check_access()
-            if bridge is not None:
-                bridge_cm = nullcontext(bridge)
-            elif mcp_pool is not None:
-                bridge_cm = nullcontext(await mcp_pool.get_bridge(config))
-            else:
-                bridge_cm = open_mcp_bridge(config)
-            async with bridge_cm as active_bridge:
-                return await run_mcp_agent(
-                    client,
-                    active_bridge,
-                    question,
-                    run=run,
-                    listener=listener,
-                    check_access=scope.check_access,
-                    sessions=sessions,
-                    scope=scope,
-                    follow=follow,
-                    skills=skills,
-                )
+    # 先校验配置与多轮幂等重放，避免重放或失效追问浪费模型客户端或拉起 MCP 子进程。
+    async with sessions() as db:
+        revision = await db.scalar(authorized_settings().with_only_columns(ModelSettings.revision))
+    if not revision:
+        raise PermissionError("模型配置缺失，请先在 AI 模型设置中配置")
+    scope = MCPRunScope(sessions, revision)
+    pre_resolved = False
+    if follow is not None:
+        if not run:
+            raise RuntimeError("多轮 MCP 对话需要 ChatRun")
+        turns = await conversation.resolve(sessions, scope, follow, question, run)
+        if isinstance(turns, str):
+            return Answer(turns, 0, 0, "done")
+        pre_resolved = True
+
+    async with authorized_client(sessions) as client:
+        if client.revision != scope.revision:
+            raise PermissionError("模型配置已变更，请重新发起任务")
+        if bridge is not None:
+            bridge_cm = nullcontext(bridge)
+        elif mcp_pool is not None:
+            bridge_cm = nullcontext(await mcp_pool.get_bridge(config))
+        else:
+            bridge_cm = open_mcp_bridge(config)
+        async with bridge_cm as active_bridge:
+            return await run_mcp_agent(
+                client,
+                active_bridge,
+                question,
+                run=run,
+                listener=listener,
+                check_access=scope.check_access,
+                sessions=sessions,
+                scope=scope,
+                follow=follow,
+                skills=skills,
+                pre_resolved=pre_resolved,
+            )

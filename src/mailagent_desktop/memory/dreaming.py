@@ -9,13 +9,11 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 
-from mailagent_desktop.assistant.models import AIGrant, ChatConversation, ChatConversationAccount, ChatTurn, ModelSettings
-from mailagent_desktop.email_accounts.models import EmailAccount
+from mailagent_desktop.assistant.models import ChatConversation, ChatTurn, ModelSettings
 from .filtering import eligible
-from .models import MemorySettings, StyleSample
+from .models import MemorySettings
 from .repository import MemoryConflict, _records
 from .schemas import MemoryRecord
-from .style_samples import MIN_STYLE_SAMPLES, StyleSampleRef, load_ready_samples
 
 MAX_TURNS = 60
 MAX_CALLS = 13
@@ -36,20 +34,6 @@ class Turn:
     answer: str
 
 
-async def _accounts(db, endpoint, conversations):
-    rows = await db.execute(select(ChatConversation.id, ChatConversationAccount.account_id, AIGrant.account_id)
-        .join(ChatConversationAccount, ChatConversation.id == ChatConversationAccount.conversation_id)
-        .outerjoin(AIGrant, AIGrant.account_id == ChatConversationAccount.account_id)
-        .where(ChatConversation.id.in_(conversations), ChatConversation.confirmed_base_url == endpoint))
-    accounts = {}
-    excluded = set()
-    for key, account, grant in rows:
-        if grant is None:
-            excluded.add(key)
-        accounts.setdefault(key, set()).add(account)
-    return {key: frozenset(ids) for key, ids in accounts.items() if key not in excluded}
-
-
 async def _consent(db):
     settings = await db.get_one(MemorySettings, 1)
     model = await db.get(ModelSettings, 1)
@@ -61,79 +45,61 @@ async def _consent(db):
 @dataclass(frozen=True)
 class Inputs:
     consent: tuple[str, str, int]
-    accounts: dict[str, frozenset[int]]
     turns: tuple[Turn, ...]
     records: tuple[MemoryRecord, ...]
-    style_samples: tuple[StyleSampleRef, ...] = ()
 
     @property
     def ids(self):
         return [t.id for t in self.turns]
 
-    @property
-    def style_ids(self):
-        return [s.id for s in self.style_samples]
-
     async def verify(self, db):
         if self.consent != await _consent(db):
             raise MemoryConflict("模型或记忆开关已变化，请重新整理。")
         if self.turns:
-            accounts = await _accounts(db, self.consent[0], list(self.accounts))
-            pending = await db.scalars(select(ChatTurn.id).where(
-                ChatTurn.id.in_(self.ids), ChatTurn.dreamed_at.is_(None), ChatTurn.dream_allowed.is_not(False)))
-            if accounts != self.accounts or set(pending) != set(self.ids):
-                raise MemoryConflict("原会话、授权或整理进度已变化，请重新整理。")
-        if self.style_samples:
-            allowed = set(await db.scalars(
-                select(AIGrant.account_id)
-                .join(EmailAccount, EmailAccount.id == AIGrant.account_id)
-                .where(AIGrant.account_id.in_({s.account_id for s in self.style_samples}),
-                       EmailAccount.provider != "demo")
+            valid_convs = set(await db.scalars(
+                select(ChatConversation.id).where(
+                    ChatConversation.id.in_({t.conversation for t in self.turns}),
+                    ChatConversation.confirmed_base_url == self.consent[0],
+                )
             ))
-            ready = set(await db.scalars(select(StyleSample.id).where(
-                StyleSample.id.in_(self.style_ids),
-                StyleSample.ready_at.is_not(None),
-                StyleSample.dreamed_at.is_(None),
-                StyleSample.account_id.in_(allowed),
-            )))
-            if ready != set(self.style_ids):
-                raise MemoryConflict("风格样本或邮箱授权已变化，请重新整理。")
+            pending = set(await db.scalars(select(ChatTurn.id).where(
+                ChatTurn.id.in_(self.ids), ChatTurn.dreamed_at.is_(None), ChatTurn.dream_allowed.is_not(False))))
+            if valid_convs != {t.conversation for t in self.turns} or pending != set(self.ids):
+                raise MemoryConflict("原会话或整理进度已变化，请重新整理。")
 
 
 async def collect(sessions, options: Options):
     async with sessions() as db:
         consent = await _consent(db)
         records = tuple(await _records(db))
-        turns, accounts = [], {}
-        style_samples: tuple[StyleSampleRef, ...] = ()
+        turns = []
         after = 0
         while options.scope != "memories" and len(turns) < MAX_TURNS:
             allowed = (ChatTurn.dream_allowed.is_(True) if options.scope == "pending"
                        else ChatTurn.dream_allowed.is_not(False))
-            rows = (await db.execute(select(ChatTurn.id, ChatTurn.conversation_id, ChatTurn.created_at,
-                                            ChatTurn.question, ChatTurn.answer)
-                .where(ChatTurn.dreamed_at.is_(None), allowed, ChatTurn.id > after)
-                .order_by(ChatTurn.id).limit(100))).all()
+            rows = (await db.execute(
+                select(ChatTurn.id, ChatTurn.conversation_id, ChatTurn.created_at,
+                       ChatTurn.question, ChatTurn.answer)
+                .join(ChatConversation, ChatConversation.id == ChatTurn.conversation_id)
+                .where(
+                    ChatTurn.dreamed_at.is_(None),
+                    allowed,
+                    ChatTurn.id > after,
+                    ChatConversation.confirmed_base_url == consent[0],
+                )
+                .order_by(ChatTurn.id).limit(100)
+            )).all()
             if not rows:
                 break
             after = rows[-1].id
-            valid = await _accounts(db, consent[0], {r.conversation_id for r in rows})
             for row in rows:
-                if row.conversation_id not in valid or not eligible(row.question):
+                if not eligible(row.question):
                     continue
-                accounts[row.conversation_id] = valid[row.conversation_id]
                 turns.append(Turn(row.id, row.conversation_id, row.created_at, row.question,
                                   row.answer[:600] if eligible(row.answer) else ""))
                 if len(turns) == MAX_TURNS:
                     break
-        if options.scope != "memories":
-            granted = set(await db.scalars(
-                select(AIGrant.account_id)
-                .join(EmailAccount, EmailAccount.id == AIGrant.account_id)
-                .where(EmailAccount.provider != "demo")
-            ))
-            style_samples = await load_ready_samples(db, granted)
-        return Inputs(consent, accounts, tuple(turns), records, style_samples)
+        return Inputs(consent, tuple(turns), records)
 
 
 @dataclass
@@ -148,7 +114,6 @@ class Run:
     tokens: int = 0
     missing_usage: int = 0
     evidence: dict[int, list[str]] = field(default_factory=dict)
-    style_evidence: dict[int, list[str]] = field(default_factory=dict)
     proposals: list = field(default_factory=list)
 
 
@@ -171,12 +136,8 @@ class Dreaming:
     async def _work(self, run, options):
         try:
             run.inputs = await collect(self.sessions, options)
-            has_style = len(run.inputs.style_samples) >= MIN_STYLE_SAMPLES
-            if not run.inputs.turns and not has_style and options.scope != "memories":
-                if run.inputs.style_samples:
-                    run.status, run.message = "done", f"没有待整理对话（风格样本 {len(run.inputs.style_samples)}/{MIN_STYLE_SAMPLES}，凑够 {MIN_STYLE_SAMPLES} 份后再归纳）。"
-                else:
-                    run.status, run.message = "done", "没有符合条件的待整理对话或风格样本。"
+            if not run.inputs.turns and options.scope != "memories":
+                run.status, run.message = "done", "没有符合条件的待整理对话。"
             else:
                 run.proposals = await self.pipeline(self.sessions, run)
                 async with self.sessions() as db:
@@ -194,7 +155,6 @@ class Dreaming:
             if run.status != "review":
                 run.inputs = None
                 run.evidence.clear()
-                run.style_evidence.clear()
                 run.proposals.clear()
 
     async def cancel(self):

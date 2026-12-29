@@ -1,53 +1,24 @@
 import json
-from contextlib import closing
-import sqlite3
 
-from alembic import command
 import pytest
 from sqlalchemy import select
 
 from mailagent_desktop.agent import context
 from mailagent_desktop.assistant.models import ChatTurn
 from mailagent_desktop.llm.mock import MockModelClient
-from mailagent_desktop.storage.database import migration_config, upgrade_database
-from test_chat import URL, frames, sdk, stream, tool
-from test_conversation import ask, create
-from test_summary import inbox, reply
+from mcp_helpers import ENDPOINT, MEM, PREF, URL, ask_payload, create_conv, enable_memory, frames, mcp_env, reply  # noqa: F401
 from test_summaries import query, response, seed
 
-MEM = "/api/memories"
-ENDPOINT = "http://localhost:11434/v1"
-PREF = {"title": "地点", "category": "preference", "content": "偏好青海湖附近的岗位"}
+pytestmark = pytest.mark.anyio
 
 
-async def enable(client):
-    state = (await client.post(MEM, json=PREF)).json()
-    change = dict(enabled=True, revision=state["settings"]["revision"], confirmed_base_url=ENDPOINT)
-    assert (await client.put(MEM + "/settings", json=change)).status_code == 200
-
-
-def test_upgrade_needs_new_consent(tmp_path):
-    path = tmp_path / "db.sqlite3"
-    config = migration_config(path)
-    command.upgrade(config, "f462ab8ec130")
-    with closing(sqlite3.connect(path)) as db:
-        db.execute("UPDATE memory_settings SET enabled=1")
-        db.execute("INSERT INTO memories VALUES (1,'title','goal','body','manual',1,'now','now')")
-        db.commit()
-        upgrade_database(path)
-        assert db.execute("SELECT enabled, confirmed_base_url FROM memory_settings").fetchone() == (0, None)
-        command.downgrade(config, "f462ab8ec130")
-        assert db.execute("SELECT content FROM memories").fetchone() == ("body",)
-
-
-@pytest.mark.anyio
-async def test_multi_only_no_history_pollution_and_replay(inbox):
-    client, sessions, factory = inbox
-    await enable(client)
-    models = [MockModelClient(reply()) for _ in range(6)]
+async def test_multi_only_no_history_pollution_and_replay(mcp_env):
+    client, sessions, factory, _ = mcp_env
+    await enable_memory(client)
+    models = [MockModelClient(reply("ok")) for _ in range(5)]
     factory.side_effect = models
-    key = await create(client)
-    data = ask(key, "只看南京")
+    key = await create_conv(client)
+    data = ask_payload(key, "只看南京")
     events = dict(frames(await client.post(URL, json=data)))
     assert events["long_memory"]["count"] == 1 and events["done"]["requests"] == 1
     messages = models[0].requests[0]["messages"]
@@ -59,26 +30,23 @@ async def test_multi_only_no_history_pollution_and_replay(inbox):
         assert await db.scalar(select(ChatTurn.question)) == "只看南京"
     replay = dict(frames(await client.post(URL, json=data)))
     assert replay["done"]["requests"] == 0 and "long_memory" not in replay
-    skip = ask(key, "继续", events["done"]["turn_id"], 2)
-    skip["follow"]["ignore_memory"] = True
+    skip = ask_payload(key, "继续", events["done"]["turn_id"], 2, ignore_memory=True)
     assert "long_memory" not in dict(frames(await client.post(URL, json=skip)))
-    await client.post(URL, json=dict(account_ids=[1], question="单次"))
-    await client.post("/api/assistant/summary", json={"email_id": 1})
-    await client.post(URL, json=ask(await create(client), "换个会话"))
+    await client.post(URL, json={"question": "单次"})
+    await client.post(URL, json=ask_payload(await create_conv(client), "换个会话"))
     await client.put(MEM + "/settings", json=dict(enabled=False, revision=2))
-    await client.post(URL, json=ask(await create(client), "关闭后"))
+    await client.post(URL, json=ask_payload(await create_conv(client), "关闭后"))
     assert [PREF["content"] in str(m.requests[0]["messages"]) for m in models] == [
-        True, False, False, False, True, False]
+        True, False, False, True, False]
 
 
-@pytest.mark.anyio
-async def test_summary_isolated_and_order(inbox, monkeypatch):
+async def test_summary_isolated_and_order(mcp_env, monkeypatch):
     from mailagent_desktop.assistant import summaries
     monkeypatch.setattr(summaries, "COMPACT_TRIGGER_TOKENS", 21_845)
     monkeypatch.setattr(summaries, "RECENT_TARGET_TOKENS", 13_653)
-    client, sessions, factory = inbox
-    await enable(client)
-    key = await create(client)
+    client, sessions, factory, _ = mcp_env
+    await enable_memory(client)
+    key = await create_conv(client)
     ids = await seed(sessions, key)
 
     class EditDuringSummary(MockModelClient):
@@ -103,60 +71,57 @@ async def test_summary_isolated_and_order(inbox, monkeypatch):
     assert main["messages"][-1]["content"].endswith("继续")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("action", ["keep", "disable", "delete", "edit", "add", "endpoint", "reopen"])
-async def test_tool_loop_keeps_snapshot_but_rechecks_consent(inbox, action):
-    client, _, factory = inbox
-    await enable(client)
-    sent = []
+async def test_tool_loop_keeps_snapshot_but_rechecks_consent(mcp_env, action):
+    client, _, factory, _ = mcp_env
+    await enable_memory(client)
     changed = {**PREF, "content": "偏好杭州的岗位"}
 
-    async def handle(request):
-        sent.append(json.loads(request.content)["messages"])
-        if len(sent) == 1:
-            if action in ("disable", "reopen"):
-                assert (await client.put(MEM + "/settings", json=dict(enabled=False, revision=2))).is_success
-                if action == "reopen":
-                    consent = dict(enabled=True, revision=3, confirmed_base_url=ENDPOINT)
-                    assert (await client.put(MEM + "/settings", json=consent)).is_success
-            elif action == "delete":
-                assert (await client.delete(MEM + "/1?revision=1")).is_success
-            elif action == "edit":
-                assert (await client.put(MEM + "/1?revision=1", json=changed)).is_success
-            elif action == "add":
-                assert (await client.post(MEM, json=changed)).is_success
-            elif action == "endpoint":
-                url = "/api/assistant/settings"
-                old = (await client.get(url)).json()
-                new = {**old, "account_ids": [], "base_url": "http://localhost:8080/v1"}
-                assert (await client.put(url, json=new)).is_success
-            return tool("search_mail", '{"q":"面试"}')
-        return stream((dict(content="完成"), "stop"))
+    class MutatingModel(MockModelClient):
+        async def chat(self, messages, **kwargs):
+            if not self.requests:
+                if action in ("disable", "reopen"):
+                    assert (await client.put(MEM + "/settings", json=dict(enabled=False, revision=2))).is_success
+                    if action == "reopen":
+                        consent = dict(enabled=True, revision=3, confirmed_base_url=ENDPOINT)
+                        assert (await client.put(MEM + "/settings", json=consent)).is_success
+                elif action == "delete":
+                    assert (await client.delete(MEM + "/1?revision=1")).is_success
+                elif action == "edit":
+                    assert (await client.put(MEM + "/1?revision=1", json=changed)).is_success
+                elif action == "add":
+                    assert (await client.post(MEM, json=changed)).is_success
+                elif action == "endpoint":
+                    url = "/api/assistant/settings"
+                    old = (await client.get(url)).json()
+                    new = {**old, "base_url": "http://localhost:8080/v1"}
+                    assert (await client.put(url, json=new)).is_success
+                return await super().chat(messages, **kwargs)
+            return await super().chat(messages, **kwargs)
 
-    following = MockModelClient(reply())
-    factory.side_effect = [sdk(handle), following]
-    events = dict(frames(await client.post(URL, json=ask(await create(client), "查面试"))))
+    first = MutatingModel(reply(None, ("describe_mcp_tool", {"name": "list_available_accounts"})), reply("完成"))
+    following = MockModelClient(reply("ok"))
+    factory.side_effect = [first, following]
+    events = dict(frames(await client.post(URL, json=ask_payload(await create_conv(client), "查面试"))))
     if action in ("disable", "reopen", "endpoint"):
         code = "permission" if action == "endpoint" else "memory_changed"
-        assert events["error"]["code"] == code and len(sent) == 1
+        assert events["error"]["code"] == code
         return
-    assert events["done"]["requests"] == 2 and sent[0][:3] == sent[1][:3]
-    mem = [m for m in sent[1] if m.get("name") == "user_memory"]
-    assert len(mem) == 1
-    assert PREF["content"] in mem[0]["content"] and changed["content"] not in mem[0]["content"]
-    await client.post(URL, json=ask(await create(client), "下一问"))
+    assert events["done"]["requests"] == 2
+    mem = [m for m in first.requests[1]["messages"] if m.get("name") == "user_memory"]
+    assert len(mem) == 1 and PREF["content"] in mem[0]["content"]
+    await client.post(URL, json=ask_payload(await create_conv(client), "下一问"))
     memory = [m["content"] for m in following.requests[0]["messages"] if m.get("name") == "user_memory"]
     assert (PREF["content"] in str(memory)) == (action in ("keep", "add"))
     assert (changed["content"] in str(memory)) == (action in ("edit", "add"))
 
 
-@pytest.mark.anyio
-async def test_new_service_requires_confirmation(inbox):
-    client, _, _ = inbox
-    await enable(client)
+async def test_new_service_requires_confirmation(mcp_env):
+    client, _, _, _ = mcp_env
+    await enable_memory(client)
     url = "/api/assistant/settings"
     old = (await client.get(url)).json()
-    changed = {**old, "account_ids": [], "base_url": "http://localhost:8080/v1"}
+    changed = {**old, "base_url": "http://localhost:8080/v1"}
     assert (await client.put(url, json=changed)).status_code == 200
     state = (await client.get(MEM)).json()
     assert not state["settings"]["enabled"] and state["items"][0]["content"] == PREF["content"]

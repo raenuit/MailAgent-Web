@@ -376,28 +376,6 @@ def _clear_staged_fields(state: ChatContextState) -> None:
     state.staged_base_tokens = None
 
 
-async def _remaining_email_ids(db, conversation_id: str, remaining_seqs: list[int]) -> set[int]:
-    remaining_eids: set[int] = set()
-    if not remaining_seqs:
-        return remaining_eids
-    rem_rows = list(await db.scalars(
-        select(ChatContextItem).where(
-            ChatContextItem.conversation_id == conversation_id,
-            ChatContextItem.seq.in_(remaining_seqs),
-            ChatContextItem.role == "tool",
-            ChatContextItem.is_cleared.is_(False),
-        )
-    ))
-    for row in rem_rows:
-        try:
-            for eid in json.loads(row.source_email_ids_json or "[]"):
-                if type(eid) is int:
-                    remaining_eids.add(eid)
-        except (ValueError, TypeError):
-            pass
-    return remaining_eids
-
-
 async def _store_anchor(sessions, access, follow, expected_generation: int,
                         boundary_seq: int, boundary_turn_id: int | None,
                         digest_json: str, run, *, generation_bump: int = 1) -> int:
@@ -449,7 +427,7 @@ async def _run_prewarm(sessions, access: HistoryScope, conversation_id: str,
         async with sessions() as db:
             await _conversation(db, access, conversation_id)
             config_row = (await db.execute(
-                authorized_settings(access.account_ids).with_only_columns(
+                authorized_settings().with_only_columns(
                     ModelSettings.revision, ModelSettings.base_url
                 )
             )).one_or_none()
@@ -523,7 +501,7 @@ async def _run_prewarm(sessions, access: HistoryScope, conversation_id: str,
             )
             start_gen = state.generation
 
-        async with authorized_client(sessions, access.account_ids) as client:
+        async with authorized_client(sessions) as client:
             digest_json, status = await _generate_background_digest(client, prefix, tools=req_tools)
         if not digest_json:
             return status
@@ -532,7 +510,7 @@ async def _run_prewarm(sessions, access: HistoryScope, conversation_id: str,
             await db.connection(execution_options={"immediate": True})
             await _conversation(db, access, conversation_id)
             config_row = (await db.execute(
-                authorized_settings(access.account_ids).with_only_columns(
+                authorized_settings().with_only_columns(
                     ModelSettings.revision, ModelSettings.base_url
                 )
             )).one_or_none()
@@ -634,9 +612,7 @@ async def _try_swap_staged(sessions, access, follow, loaded, messages: list[dict
             return None
         if run.stopping:
             raise asyncio.CancelledError
-        remaining_eids = await _remaining_email_ids(
-            db, follow.conversation_id, loaded.item_seqs[stop_idx:]
-        )
+        remaining_none = None
         state.anchor_seq = staged_seq
         if staged_turn_id is not None:
             state.anchor_through_turn_id = staged_turn_id
@@ -646,7 +622,7 @@ async def _try_swap_staged(sessions, access, follow, loaded, messages: list[dict
         state.generation += 1
         new_generation = state.generation
 
-    active_sources = [(c, s) for c, s in loaded.active_sources if s.email_id in remaining_eids]
+    del remaining_none
     new_sticky = {i - stop_idx for i in sticky_indices if i >= stop_idx}
     new_protected = {i - stop_idx for i in protected_indices if i >= stop_idx}
     effective_through = staged_turn_id if staged_turn_id is not None else loaded.anchor_through_turn_id
@@ -662,7 +638,6 @@ async def _try_swap_staged(sessions, access, follow, loaded, messages: list[dict
         sticky_indices=new_sticky,
         protected_indices=new_protected,
         cleared_tool_ids=cleared_tool_ids,
-        active_sources=active_sources,
         last_prompt_tokens=None,
         staged_anchor_json=None,
         staged_through_seq=None,
@@ -833,7 +808,6 @@ async def compact_context(sessions, access, follow, loaded, scope, client, run, 
                 ChatContextItem.seq <= boundary_seq,
             )
         )
-        remaining_eids = await _remaining_email_ids(db, follow.conversation_id, item_seqs[stop_idx:])
 
     digest_json = fresh["content"].removeprefix(SUMMARY_LABEL)
     # 存在进行中/超时的后台预热任务时，同步降级连续推进两次版本号（+2），凑出 Δ ≥ 2 拦截迟到的旧任务。
@@ -843,7 +817,6 @@ async def compact_context(sessions, access, follow, loaded, scope, client, run, 
         boundary_seq, boundary_turn_id, digest_json, run,
         generation_bump=gen_bump,
     )
-    active_sources = [(c, s) for c, s in loaded.active_sources if s.email_id in remaining_eids]
     new_sticky = {i - stop_idx for i in sticky_indices if i >= stop_idx}
     new_protected = {i - stop_idx for i in protected_indices if i >= stop_idx}
     effective_through = boundary_turn_id if boundary_turn_id is not None else loaded.anchor_through_turn_id
@@ -860,7 +833,6 @@ async def compact_context(sessions, access, follow, loaded, scope, client, run, 
         sticky_indices=new_sticky,
         protected_indices=new_protected,
         cleared_tool_ids=cleared_tool_ids,
-        active_sources=active_sources,
         last_prompt_tokens=None,
         staged_anchor_json=None,
         staged_through_seq=None,

@@ -1,4 +1,4 @@
-"""在本机启动 MailAgent，服务就绪后打开默认浏览器。"""
+"""在本机启动 MailAgent MCP，服务就绪后打开默认浏览器。"""
 import argparse
 import asyncio
 import errno
@@ -16,17 +16,9 @@ HOST = "127.0.0.1"
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--practice-deepseek", action="store_true", help="独立虚构邮箱，调用已配置的真实 DeepSeek，会产生费用")
-    modes.add_argument("--practice", action="store_true", help="离线体验，使用独立的虚构邮箱和本地模拟问答")
-    modes.add_argument("--eval-deepseek", action="store_true", help="独立 86 封测评库，调用已配置的真实 DeepSeek，会产生费用")
-    modes.add_argument("--eval", action="store_true", help="离线查看 86 封测评库（data/eval）")
-    parser.add_argument("--port", type=int, help="默认 8765，离线体验 8767，DeepSeek 体验 8768，离线测评 8769，DeepSeek 测评 8770")
+    parser.add_argument("--port", type=int, default=8765, help="默认 8765")
     parser.add_argument("--no-browser", action="store_true", help="仅启动服务")
     args = parser.parse_args()
-    if args.port is None:
-        args.port = (8770 if args.eval_deepseek else 8769 if args.eval
-                     else 8768 if args.practice_deepseek else 8767 if args.practice else 8765)
     if not 1 <= args.port <= 65535:
         parser.error("端口应在 1 到 65535 之间")
 
@@ -47,7 +39,7 @@ def main() -> int:
             await super().startup(sockets=sockets)
             if not self.started:
                 return
-            print(f"MailAgent Desktop  {url}  (Ctrl+C 停止)", flush=True)
+            print(f"MailAgent MCP  {url}  (Ctrl+C 停止)", flush=True)
             if not args.no_browser:
                 try:
                     if await asyncio.to_thread(webbrowser.open, url):
@@ -56,7 +48,6 @@ def main() -> int:
                     pass
                 print(f"请手动打开 {url}", flush=True)
 
-    # 将绑定成功的同一个套接字交给服务，避免检查后端口又被占用。
     with socket.socket() as sock:
         if os.name == "nt":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -68,14 +59,7 @@ def main() -> int:
             if exc.errno not in (errno.EADDRINUSE, errno.EACCES):
                 raise
             parser.error(f"端口 {args.port} 已被占用或不可用，请用 --port 指定其他端口")
-        if args.eval or args.eval_deepseek:
-            from scripts.seed_eval import eval_app
-            app = asyncio.run(eval_app(args.port, deepseek=args.eval_deepseek))
-        elif args.practice or args.practice_deepseek:
-            from scripts.practice import practice_app
-            app = asyncio.run(practice_app(args.port, deepseek=args.practice_deepseek))
-        else:
-            app = create_app(args.port)
+        app = create_app(args.port)
         config = uvicorn.Config(app, host=HOST, port=args.port,
                                 access_log=False, proxy_headers=False)
         LocalServer(config).run(sockets=[sock])

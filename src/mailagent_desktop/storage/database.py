@@ -1,9 +1,7 @@
 from datetime import UTC, datetime
 from pathlib import Path
 
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import URL, Engine, Text, TypeDecorator, event
+from sqlalchemy import URL, Engine, Text, TypeDecorator, create_engine as create_sync_engine, event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -17,7 +15,7 @@ def utc_now() -> datetime:
 
 
 class UTCText(TypeDecorator[datetime]):
-    """沿用 IMAP 适配器的无时区 UTC 约定，按固定精度写入 SQLite。"""
+    """沿用无时区 UTC 约定，按固定微秒精度写入 SQLite。"""
     impl = Text
     cache_ok = True
 
@@ -44,7 +42,7 @@ def configure_sqlite(engine: Engine, *, migrating: bool = False) -> None:
             if cursor.fetchone() != (1,):
                 raise RuntimeError("SQLite 外键未启用")
             cursor.execute("PRAGMA busy_timeout = 5000")
-            # WAL 持久保存在库中。启动迁移前设置，业务连接只检查，避免重复切换。
+            # WAL 持久保存在库中。初始化时设置，业务连接只检查，避免重复切换。
             cursor.execute("PRAGMA journal_mode = WAL" if migrating else "PRAGMA journal_mode")
             if cursor.fetchone() != ("wal",):
                 raise RuntimeError("SQLite 未启用 WAL，请检查数据库目录是否可写并支持共享内存")
@@ -64,11 +62,20 @@ def create_engine(path: Path) -> AsyncEngine:
     return engine
 
 
-def migration_config(path: Path) -> Config:
-    config = Config(str(Path(__file__).resolve().parents[3] / "alembic.ini"))
-    config.attributes["database_path"] = path
-    return config
+def init_database(path: Path) -> None:
+    """初始化瘦身后的 7 表 SQLite 数据库（幂等），绝不触碰旧版 mailagent.sqlite3。"""
+    from mailagent_desktop.assistant import models as _assistant_models  # noqa: F401
+    from mailagent_desktop.memory import models as _memory_models  # noqa: F401
 
-
-def upgrade_database(path: Path) -> None:
-    command.upgrade(migration_config(path), "head")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    engine = create_sync_engine(URL.create("sqlite", database=str(path)), hide_parameters=True)
+    configure_sqlite(engine, migrating=True)
+    try:
+        with engine.begin() as conn:
+            Base.metadata.create_all(conn)
+            conn.execute(text(
+                "INSERT OR IGNORE INTO memory_settings (id, enabled, confirmed_base_url, revision) "
+                "VALUES (1, 0, NULL, 1)"
+            ))
+    finally:
+        engine.dispose()

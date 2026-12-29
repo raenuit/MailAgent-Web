@@ -3,8 +3,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from mailagent_desktop.assistant.prompts import HISTORY_SYSTEM, MAIL_SYSTEM
-from mailagent_desktop.assistant.tools import READ_ONLY_TOOLS, analyze_emails
+from mailagent_desktop.assistant.prompts import HISTORY_SYSTEM
 from mailagent_desktop.skills import SkillFormatError, parse_skill
 from mailagent_desktop.skills.loader import MAX_HEADER_BYTES, MAX_SKILL_BYTES
 
@@ -17,11 +16,10 @@ def document(header=HEADER, body="# 步骤\n\n读取预览"):
 
 
 def test_interview_rules_are_scoped_to_skill():
-    batch_system = analyze_emails.messages("按用户要求核实", [])[0]["content"]
     skill = parse_skill(EXAMPLE.read_bytes())
     for term in ("面试", "招聘推广", "岗位", "轮次", "高校复试"):
         assert term in skill.body
-        assert all(term not in prompt for prompt in (MAIL_SYSTEM, HISTORY_SYSTEM, batch_system))
+        assert term not in HISTORY_SYSTEM
 
 
 def test_example_and_catalog():
@@ -30,10 +28,6 @@ def test_example_and_catalog():
     assert entry == {"name": "interview-search",
                      "description": "从已授权收件箱中查找企业面试邀请，区分个人邀约、招聘宣传和高校复试。"}
     assert skill.metadata.allowed_tools == ("search_mail", "read_mail", "analyze_emails")
-    assert set(skill.metadata.allowed_tools) <= {t["function"]["name"] for t in [*READ_ONLY_TOOLS, analyze_emails.SPEC]}
-    for rule in ("search_ref", "criteria", "limit=0", "limit=10", "route=direct", "route=batch", "改期", "取消", "待核实", "cite"):
-        assert rule in skill.body
-    assert skill.body.startswith("# 查找面试邀请") and "next_cursor" in skill.body
     with pytest.raises(ValidationError):
         skill.metadata.name = "other"
 

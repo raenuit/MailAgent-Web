@@ -1,8 +1,5 @@
 import asyncio
-from contextlib import closing
-import sqlite3
 
-from alembic import command
 from pydantic import ValidationError
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -13,36 +10,13 @@ from mailagent_desktop.memory.repository import (
     delete_memory, get_memory, list_memories, memory_message, update_memory,
 )
 from mailagent_desktop.memory.schemas import MemoryDraft
-from mailagent_desktop.storage.database import create_engine, migration_config, upgrade_database
-
-
-@pytest.mark.parametrize("start", ["e178b0ce57d1", "b90db5f7aa12"])
-def test_memory_upgrade_and_downgrade(tmp_path, start):
-    path = tmp_path / "before.sqlite3"
-    config = migration_config(path)
-    command.upgrade(config, start)
-    with closing(sqlite3.connect(path)) as db:
-        db.execute("INSERT INTO chat_conversations VALUES ('c','test','url','now','now')")
-        db.execute("INSERT INTO chat_turns (conversation_id,request_id,question,answer,created_at)"
-                   " VALUES ('c','r','问题','回答','now')")
-        if start == "b90db5f7aa12":
-            db.execute("INSERT INTO chat_summaries VALUES ('c',1,'{}',1,1,'now')")
-        db.commit()
-        upgrade_database(path)
-        upgrade_database(path)
-        assert db.execute("SELECT count(*) FROM memories").fetchone() == (0,)
-        assert db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chat_summaries'").fetchone() == (0,)
-        command.downgrade(config, "b90db5f7aa12")
-        assert db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chat_summaries'").fetchone() == (1,)
-        assert not db.execute("PRAGMA table_info(memories)").fetchall()
-        assert db.execute("SELECT question,answer FROM chat_turns").fetchone() == ("问题", "回答")
-        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+from mailagent_desktop.storage.database import create_engine, init_database
 
 
 @pytest.fixture
 async def sessions(tmp_path):
     path = tmp_path / "memory.sqlite3"
-    upgrade_database(path)
+    init_database(path)
     engine = create_engine(path)
     try:
         yield async_sessionmaker(engine)

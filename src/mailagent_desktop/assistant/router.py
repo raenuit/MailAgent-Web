@@ -3,11 +3,10 @@ import json
 from typing import Annotated
 
 import anyio
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from fastapi import APIRouter, HTTPException, Path, Query, Request
 
-from mailagent_desktop.email_accounts.repository import is_demo
 from mailagent_desktop.llm.client import ModelError
 from mailagent_desktop.memory.retrieval import MemoryChanged
 from mailagent_desktop.skills import SkillRegistry
@@ -17,12 +16,9 @@ from . import history, settings
 from .chat import ChatRun
 from .conversation import FollowUp
 from .history import HistoryConflict, HistoryScope, create_conversation
-from .tools import mail_tools
-from .tools.writing import WritingRequest, WritingError
-from .batch_writing import BatchRequest
-from .mcp_client import mcp_mode_enabled
+from .mcp_client import MCPBridgePool
 from .mcp_service import ask_mail_mcp
-from .service import Summary, SummaryRequest, ask_mail, summarize
+from .models import ModelSettings
 
 router = APIRouter(prefix="/api/assistant")
 
@@ -35,17 +31,21 @@ async def _input(request: Request):
         raise HTTPException(422, "检查模型名、密钥与服务地址。远程地址需 HTTPS，不能含账号、查询参数或片段。") from None
 
 
-async def _sessions(request):
-    sessions = request.app.state.sessions
-    async with sessions() as db:
-        if await is_demo(db):
-            raise HTTPException(403, "演示模式不支持模型配置")
-    return sessions
+def _sessions(request: Request):
+    return request.app.state.sessions
+
+
+@router.get("/mcp-status")
+async def mcp_status(request: Request):
+    pool: MCPBridgePool | None = getattr(request.app.state, "mcp_pool", None)
+    if pool is None:
+        return {"enabled": True, "connected": False, "tools": []}
+    return pool.status()
 
 
 @router.get("/settings")
 async def get_settings(request: Request):
-    sessions = await _sessions(request)
+    sessions = _sessions(request)
     async with sessions() as db:
         return await settings.public_settings(db)
 
@@ -53,14 +53,14 @@ async def get_settings(request: Request):
 @router.put("/settings")
 async def save(request: Request):
     try:
-        return await settings.save_settings(await _sessions(request), await _input(request))
+        return await settings.save_settings(_sessions(request), await _input(request))
     except CredentialError:
         raise HTTPException(500, "当前 Windows 用户无法保护密钥，配置未更改") from None
 
 
 @router.delete("/settings")
 async def clear(request: Request, revision: str):
-    await settings.clear_settings(await _sessions(request), revision)
+    await settings.clear_settings(_sessions(request), revision)
     return {"cleared": True}
 
 
@@ -74,28 +74,10 @@ def _model_failure(exc: ModelError) -> HTTPException:
     return HTTPException(502, detail)
 
 
-@router.post("/summary", response_model_exclude_none=True)
-async def summary(request: Request, data: SummaryRequest) -> Summary:
-    running = request.app.state.summarizing
-    if data.email_id in running:
-        raise HTTPException(409, "这封邮件正在生成摘要，请稍后再试")
-    running.add(data.email_id)
-    try:
-        return await summarize(await _sessions(request), data.email_id)
-    except PermissionError:
-        raise HTTPException(403, "请在 AI 模型设置中确认此邮箱已授权，再重新生成") from None
-    except CredentialError:
-        raise HTTPException(422, "无法读取密钥，请在 AI 模型设置中重新填写") from None
-    except ModelError as exc:
-        raise _model_failure(exc) from None
-    finally:
-        running.discard(data.email_id)
-
-
 @router.post("/settings/test")
 async def test_connection(request: Request):
     state = request.app.state
-    sessions = await _sessions(request)
+    sessions = _sessions(request)
     data = await _input(request)
     if state.testing_model:
         raise HTTPException(409, "正在测试连接，请稍后再试")
@@ -117,31 +99,25 @@ async def test_connection(request: Request):
         state.testing_model = False
 
 
-class Accounts(BaseModel):
+class Question(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
-    account_ids: list[Annotated[int, Field(gt=0, lt=2**63)]] = Field(min_length=1, max_length=100)
-
-
-class Question(Accounts):
     question: str = Field(min_length=1, max_length=4000)
     follow: FollowUp | None = None
-    selected_draft: str | None = Field(None, pattern=r"^[a-f0-9]{32}$")
-    selected_mail: int | None = Field(None, gt=0, lt=2**63)
-    writing: WritingRequest | BatchRequest | None = None
 
 
 @router.post("/conversations")
 async def new_conversation(request: Request):
-    sessions = await _sessions(request)
+    sessions = _sessions(request)
     try:
-        data = Accounts.model_validate_json(await request.body())
-        async with mail_tools(sessions, data.account_ids) as scope:
-            key = await create_conversation(sessions, HistoryScope(scope.account_ids, scope.revision))
-            return {"conversation_id": key, "account_ids": sorted(scope.account_ids)}
-    except ValidationError:
-        raise HTTPException(422, "请选择邮箱") from None
+        async with sessions() as db:
+            row = await db.get(ModelSettings, 1)
+            if not row:
+                raise PermissionError
+            revision = row.revision
+        key = await create_conversation(sessions, HistoryScope(revision))
+        return {"conversation_id": key}
     except PermissionError:
-        raise HTTPException(403, "请先在模型设置中授权邮箱") from None
+        raise HTTPException(403, "请先配置 AI 模型设置") from None
 
 
 ConversationKey = Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")]
@@ -149,16 +125,16 @@ ConversationKey = Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")]
 
 @router.get("/conversations")
 async def conversations(request: Request):
-    return await history.list_conversations(await _sessions(request))
+    return await history.list_conversations(_sessions(request))
 
 
 @router.get("/conversations/{key}")
 async def get_conversation(request: Request, key: ConversationKey,
                            before: Annotated[int | None, Query(gt=0, lt=2**63)] = None):
     try:
-        page = await history.conversation_page(await _sessions(request), key, before)
+        page = await history.conversation_page(_sessions(request), key, before)
     except PermissionError:
-        raise HTTPException(403, "邮箱授权或模型服务地址已变化，请检查 AI 模型设置。") from None
+        raise HTTPException(403, "模型配置或服务地址已变化，请检查 AI 模型设置。") from None
     if page is None:
         raise HTTPException(404, "会话已删除，请刷新历史列表。")
     return page
@@ -171,7 +147,7 @@ async def clear_summary(request: Request, key: ConversationKey):
         raise HTTPException(409, "会话正在使用，请稍后再试")
     state.deleting_conversations.add(key)
     try:
-        await history.clear_summary(await _sessions(request), key)
+        await history.clear_summary(_sessions(request), key)
         return {"deleted": True}
     finally:
         state.deleting_conversations.discard(key)
@@ -179,7 +155,7 @@ async def clear_summary(request: Request, key: ConversationKey):
 
 @router.delete("/conversations/{key}")
 async def remove_conversation(request: Request, key: ConversationKey):
-    sessions = await _sessions(request)
+    sessions = _sessions(request)
     state = request.app.state
     if key in state.deleting_conversations:
         raise HTTPException(409, "会话正在删除")
@@ -191,7 +167,7 @@ async def remove_conversation(request: Request, key: ConversationKey):
             if run.task:
                 await asyncio.gather(run.task, return_exceptions=True)
             else:
-                run.stopping = True  # 已占用会话，流还未启动
+                run.stopping = True
         await history.delete_conversation(sessions, key)
         return {"deleted": True}
     finally:
@@ -200,50 +176,41 @@ async def remove_conversation(request: Request, key: ConversationKey):
 
 async def _answer(sessions, data: Question, run: ChatRun, skills: SkillRegistry, mcp_pool=None):
     try:
-        if mcp_mode_enabled() and not data.writing:
-            answer = await ask_mail_mcp(
-                sessions, data.account_ids, data.question, run=run,
-                follow=data.follow, skills=skills, mcp_pool=mcp_pool,
-            )
-        else:
-            answer = await ask_mail(sessions, data.account_ids, data.question, run=run, follow=data.follow,
-                                    skills=skills, writing=data.writing, selected_draft=data.selected_draft,
-                                    selected_mail=data.selected_mail)
+        answer = await ask_mail_mcp(
+            sessions, data.question, run=run,
+            follow=data.follow, skills=skills, mcp_pool=mcp_pool,
+        )
         if answer.status == "limit":
             run.emit("error", message=answer.text, code="limit")
             return
-        if run.failed_tools:
-            message = "草稿未保存，请核对写作目标和内容。" if data.writing else "邮件检索未成功，请缩小范围或调整问题。"
-            run.emit("error", message=message, code="tool")
-            return
         run.emit("coverage", **run.coverage)
-        run.emit("sources", items=run.sources)
         extra = {}
         if data.follow:
-            extra = dict(turn_id=run.turn_id, cards=run.cards, history_budget=history.HISTORY_BYTES,
-                         history_bytes=history.turn_bytes(data.question, answer.text, run.cards, run.answer_parts, run.drafts.items()))
-        extra.update(history.draft_fields(sorted(run.drafts.items())))
-        if run.draft_proposal:
-            extra["draft_proposal"] = run.draft_proposal
-        if run.answer_parts is not None and (data.follow or any(type(p) is int for p in run.answer_parts)):
-            extra.update(parts=run.answer_parts, cards=run.cards)
-        run.emit("done", text=answer.text, requests=answer.model_requests + run.compression_calls
-                 + (run.batch_budget.used if run.batch_budget else 0),
-                 tools=answer.tool_calls, **extra)
-    except WritingError as exc:
-        run.emit("error", message=str(exc), code="draft")
+            extra = dict(
+                turn_id=run.turn_id,
+                history_budget=history.HISTORY_BYTES,
+                history_bytes=history.turn_bytes(data.question, answer.text),
+            )
+        run.emit(
+            "done",
+            text=answer.text,
+            requests=answer.model_requests + run.compression_calls,
+            tools=answer.tool_calls,
+            draft_saved=run.draft_saved,
+            **extra,
+        )
     except HistoryConflict as exc:
         run.emit("error", message=str(exc), code="history")
     except MemoryChanged as exc:
         run.emit("error", message=str(exc), code="memory_changed")
     except PermissionError:
-        run.emit("error", message="请检查邮箱的 AI 授权与模型设置。", code="permission")
+        run.emit("error", message="请先在 AI 模型设置中完成配置。", code="permission")
     except ModelError as exc:
         run.emit("error", message=_model_failure(exc).detail, code=exc.code)
     except CredentialError:
         run.emit("error", message="无法读取模型密钥，请重新配置。", code="auth")
     except Exception:
-        run.emit("error", message="问答中断，请稍后重试。", code="internal")
+        run.emit("error", message="问答中断，请确认 mcp-email-server 已完成配置后重试。", code="internal")
 
 
 def _frame(event, data):
@@ -279,11 +246,9 @@ class ChatStream(StreamingResponse):
             try:
                 await self.stream_response(send)
             except OSError:
-                # 客户端已断开，不能继续发送错误事件。
                 pass
             finally:
                 group.cancel_scope.cancel()
-                # 断开可能发生在生成器 yield 后写 socket 的阶段。
                 with anyio.CancelScope(shield=True):
                     await self.body_iterator.aclose()
 
@@ -297,7 +262,6 @@ async def _stream(request, sessions, data, run):
         sessions, data, run, request.app.state.skills, getattr(request.app.state, "mcp_pool", None),
     ))
     registry[run.id] = run
-    # 处理任务尚未进入协程就被取消的情况。
     run.task.add_done_callback(lambda _: run.emit("closed"))
     try:
         yield _frame("start", {"run_id": run.id})
@@ -318,14 +282,12 @@ async def _stream(request, sessions, data, run):
 
 @router.post("/chat")
 async def chat(request: Request):
-    sessions = await _sessions(request)
+    sessions = _sessions(request)
     try:
         data = Question.model_validate_json(await request.body())
     except ValidationError:
-        raise HTTPException(422, "请选择邮箱并输入 1～4000 字的问题。") from None
-    if isinstance(data.writing, WritingRequest) and data.writing.editor_preview and data.follow:
-        raise HTTPException(422, "编辑器建议不写入聊天历史")
-    run = ChatRun(batch_slots=request.app.state.batch_slots)
+        raise HTTPException(422, "请输入 1～4000 字的问题。") from None
+    run = ChatRun()
     stream = ChatStream(_stream(request, sessions, data, run), media_type="text/event-stream",
                         headers={"X-Accel-Buffering": "no"})
     stream.run = run
@@ -336,7 +298,6 @@ async def chat(request: Request):
 
 @router.post("/chat/cancel")
 async def cancel_chat(request: Request):
-    # 服务端签发的随机运行编号只通过同源流返回，不放进访问日志中的 URL。
     try:
         data = await request.json()
     except ValueError:

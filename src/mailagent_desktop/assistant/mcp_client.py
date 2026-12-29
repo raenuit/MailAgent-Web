@@ -102,10 +102,6 @@ ALWAYS_BLOCKED_TOOLS = frozenset({
 })
 
 
-def mcp_mode_enabled() -> bool:
-    return os.getenv("MAILAGENT_MCP_ENABLED", "").strip().lower() in TRUE_VALUES
-
-
 def mcp_progressive_enabled() -> bool:
     raw = os.getenv("MAILAGENT_MCP_PROGRESSIVE", "1").strip().lower()
     return raw in TRUE_VALUES
@@ -392,6 +388,25 @@ class MCPBridgePool:
             stop.set()
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
+
+    def status(self, config: MCPServerConfig | None = None) -> dict[str, Any]:
+        """返回当前 MCP 配置与连接池缓存状态（只读，不主动拉起子进程）。"""
+        cfg = config if config is not None else MCPServerConfig.from_env()
+        connected = (
+            self._bridge is not None
+            and self._task is not None
+            and not self._task.done()
+        )
+        return {
+            "enabled": True,
+            "server_name": self._bridge.server_name if connected and self._bridge else cfg.server_name,
+            "command": cfg.command,
+            "progressive": mcp_progressive_enabled(),
+            "allow_send": cfg.allow_send,
+            "allow_delete": cfg.allow_delete,
+            "connected": connected,
+            "tools": sorted(self._bridge.tool_names) if connected and self._bridge else [],
+        }
 
     async def close(self) -> None:
         async with self._lock:
