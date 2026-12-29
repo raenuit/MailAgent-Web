@@ -2,15 +2,15 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { categories, memories, type Draft, type MemoryItem } from '../api/memory'
 
-defineProps<{ disabled: boolean; offline?: boolean }>()
+defineProps<{ disabled: boolean }>()
 const emit = defineEmits<{ refresh: [] }>()
 const labels = { add: '新增', replace: '更新', merge: '合并并归档原项', archive: '归档' }
 type Item = {
   op: keyof typeof labels; draft: Draft | null; reason: string; originals: MemoryItem[]
-  sources: { id: number; kind?: 'turn' | 'style'; time: string; quotes: string[] }[]
+  sources: { id: number; kind?: 'turn'; time: string; quotes: string[] }[]
 }
 type Job = {
-  id: string; status: string; message: string; completed: number; total: number; count: number; style_count?: number
+  id: string; status: string; message: string; completed: number; total: number; count: number
   calls: number; tokens: number; missing_usage: number; items?: Item[]
 }
 type Size = { before: number; after: number; limit: number }
@@ -78,7 +78,7 @@ onUnmounted(() => { stopped = true; window.clearTimeout(poll) })
     <strong>Dreaming · 整理记忆</strong>
     <p v-if="job?.message" role="status">{{ job.message }}</p>
     <p v-if="job?.status === 'cancelled'">已取消，可重新整理。</p>
-    <p v-if="job?.calls && !offline">{{ job.calls }} 次模型调用 · {{ job.tokens }} tokens{{ job.missing_usage ? '（部分用量未返回）' : '' }}</p>
+    <p v-if="job?.calls">{{ job.calls }} 次模型调用 · {{ job.tokens }} tokens{{ job.missing_usage ? '（部分用量未返回）' : '' }}</p>
     <p v-if="error" role="alert">{{ error }} <button :disabled="busy" @click="update()">刷新任务</button></p>
     <fieldset :disabled="disabled || busy">
       <template v-if="running">
@@ -87,12 +87,12 @@ onUnmounted(() => { stopped = true; window.clearTimeout(poll) })
           ? '正在对照已有记忆' : '正在整理 · 已分析 ' + job?.completed + ' / ' + job?.total + ' 批' }}</p>
       </template>
       <template v-else-if="review">
-        <p>本批 {{ job?.count }} 轮对话<template v-if="job?.style_count">、{{ job.style_count }} 份写作风格样本</template>。确认后仅保存勾选项，其余忽略。确认或忽略都会将本批对话标为已整理并清理已用风格样本，取消可重试。关闭窗口会丢弃未提交的编辑。</p>
+        <p>本批 {{ job?.count }} 轮对话。确认后仅保存勾选项，其余忽略。确认或忽略都会将本批对话标为已整理，取消可重试。关闭窗口会丢弃未提交的编辑。</p>
         <p v-if="!job?.items?.length">没有需要修改的记忆。</p>
         <article v-for="(item, i) in job?.items" :key="i">
           <label><input v-model="checked[i]" type="checkbox"/> <b>{{ labels[item.op] }}</b> · {{ item.reason }}</label>
           <p v-for="old in item.originals" :key="old.id">原有 · {{ old.title }}（{{ categories[old.category] }}）<br/>{{ old.content }}</p>
-          <p v-for="source in item.sources" :key="(source.kind ?? 'turn') + '-' + source.id">{{ source.kind === 'style' ? '写作风格样本' : '用户原话' }} · {{ new Date(source.time).toLocaleString() }} · #{{ source.id }}<br/>{{ source.quotes.join(' / ') }}</p>
+          <p v-for="source in item.sources" :key="source.id">用户原话 · {{ new Date(source.time).toLocaleString() }} · #{{ source.id }}<br/>{{ source.quotes.join(' / ') }}</p>
           <template v-if="item.draft">
             <div class="flex gap-2">
               <input v-model="item.draft.title" aria-label="建议标题" maxlength="100" class="min-w-0 grow"/>
@@ -105,9 +105,8 @@ onUnmounted(() => { stopped = true; window.clearTimeout(poll) })
         </article>
       </template>
       <template v-else-if="job && job.status !== 'stale'">
-        <p v-if="offline">{{ scope === 'memories' ? '仅整理已有记忆。' : '每次最多整理 60 轮模拟对话。' }}本机模拟，无需联网或付费。确认后才修改记忆。</p>
-        <p v-else-if="scope === 'memories'">只将未归档记忆交给当前模型整理，不读取对话。可能产生费用，确认后才修改。</p>
-        <p v-else>从当前模型地址下仍有授权的全部邮箱会话中，选取最多 60 轮，并同步归纳已发送且改稿过的 AI 初稿/终稿风格样本（至少 2 份）。可能产生费用，确认后才修改记忆。</p>
+        <p v-if="scope === 'memories'">只将未归档记忆交给当前模型整理，不读取对话。可能产生费用，确认后才修改。</p>
+        <p v-else>从当前模型地址下的历史会话中，选取最多 60 轮待整理对话提炼长期偏好与规则。可能产生费用，确认后才修改记忆。</p>
         <select v-model="scope" aria-label="整理范围">
           <option value="pending">待整理对话</option>
           <option value="legacy">待整理对话及旧版历史</option>

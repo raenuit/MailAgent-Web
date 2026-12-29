@@ -4,7 +4,6 @@ import { nextTick, onMounted, ref } from 'vue'
 import { NotebookText, Pencil, Plus, RefreshCw, Trash2, X } from '@lucide/vue'
 import { categories, memories, StaleMemory, type Draft, type MemoryItem, type Overview } from '../api/memory'
 
-defineProps<{ demo: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement>()
 const titleField = ref<HTMLInputElement>()
@@ -53,11 +52,9 @@ function reload() {
 }
 function toggle() {
   const { settings, base_url } = state.value!
-  const offline = base_url === 'practice://offline'
   if (!settings.enabled) {
     if (!base_url) return
-    const target = offline ? '离线模拟器仅在本机演示加载流程。'
-      : '每次多轮问答会将全部未归档的长期记忆发送给以下模型服务：\n' + base_url
+    const target = '每次多轮问答会将全部未归档的长期记忆发送给以下模型服务：\n' + base_url
     if (!confirm(target + '\n包括以后新增的记忆。仅在你信任该服务时开启。是否继续？')) return
   }
   void run(() => memories('PUT', '/settings', {
@@ -108,10 +105,8 @@ onMounted(() => {
           <button class="switch" role="switch" aria-label="跨会话使用记忆" :aria-checked="state.settings.enabled"
             :disabled="busy || !!draft || !state.base_url" @click="toggle"></button>
         </div>
-        <p>{{ demo ? '体验库独立保存，与正式邮箱隔离。' : '本机所有邮箱共享，关闭开关仍保留记录。' }}
-          聊天只读记忆，AI 整理需单独启动并确认。单次问答不加载记忆。增删改从下一次提问生效，正在进行的问答仍可能发送旧内容。请勿记录密码或验证码。</p>
+        <p>仅保存在本机 SQLite，关闭开关仍保留记录。聊天只读记忆，AI 整理需单独启动并确认。增删改从下一次提问生效。请勿记录密码或验证码。</p>
         <p v-if="!state.base_url">请先在 AI 模型设置中配置服务，再开启记忆。</p>
-        <p v-else-if="state.base_url === 'practice://offline'">离线体验不连接云端。可在这里管理体验记忆。</p>
         <p v-else class="endpoint">开启后，多轮问答会将全部未归档记忆发送至 {{ state.base_url }}。更换服务地址后需重新确认。</p>
         <div class="flex justify-between text-sm">
           <span>{{ state.items.length }} 条记忆</span>
@@ -122,8 +117,7 @@ onMounted(() => {
       <div v-if="error" class="feedback error" role="alert">{{ error }}</div>
       <div v-else-if="notice || busy" class="feedback" role="status">{{ busy ? '正在处理…' : notice }}</div>
       <div v-if="state" class="body">
-        <DreamPanel v-if="state.settings.enabled" :offline="state.base_url === 'practice://offline'"
-          v-show="!draft" :disabled="busy || !!draft" @refresh="reload"/>
+        <DreamPanel v-if="state.settings.enabled" v-show="!draft" :disabled="busy || !!draft" @refresh="reload"/>
         <form v-if="draft" @submit.prevent="save">
           <h2>{{ original ? '编辑记忆' : '添加记忆' }}</h2>
           <div v-if="stale" class="comparison" role="status">

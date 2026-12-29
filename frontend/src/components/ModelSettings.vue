@@ -1,35 +1,32 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { LockKeyhole, Sparkles, X } from '@lucide/vue'
-import type { Account } from '../api/emails'
 
-defineProps<{ boxes: Account[] }>()
 const emit = defineEmits<{ close: [] }>()
 const presets = [
-  ['DeepSeek', 'https://api.deepseek.com', 'deepseek-flash'],
+  ['DeepSeek', 'https://api.deepseek.com', 'deepseek-chat'],
   ['OpenAI', 'https://api.openai.com/v1', 'gpt-4.1'],
   ['通义千问', 'https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus'],
   ['Gemini', 'https://generativelanguage.googleapis.com/v1beta/openai/', ''],
   ['Ollama · 本机', 'http://127.0.0.1:11434/v1', ''],
   ['自定义', '', ''],
 ]
-type Settings = { revision: string; base_url: string; model: string; account_ids: number[] }
+type Settings = { revision: string; base_url: string; model: string }
 const dialog = ref<HTMLDialogElement>()
 const saved = ref<Settings | null>(null)
 const provider = ref(0)
 const url = ref(presets[0][1])
 const model = ref(presets[0][2])
 const key = ref('')
-const selected = ref<number[]>([])
 const busy = ref('读取')
 const ready = ref(false)
 const info = ref('')
 const error = ref('')
-const changed = computed(() => !!saved.value && saved.value.base_url !== url.value.trim().replace(/\/+$/, ''))
-const local = computed(() => {
-  try { return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url.value).hostname) }
+const changed = (val: string) => !!saved.value && saved.value.base_url !== val.trim().replace(/\/+$/, '')
+const isLocal = (val: string) => {
+  try { return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(val).hostname) }
   catch { return false }
-})
+}
 const endpoint = '/api/assistant/settings'
 
 function clearStatus() {
@@ -38,7 +35,6 @@ function clearStatus() {
 }
 function resetAddress() {
   key.value = ''
-  selected.value = []
   clearStatus()
 }
 function preset() {
@@ -48,7 +44,7 @@ function preset() {
 }
 async function action(kind: '读取' | '保存' | '测试' | '清除') {
   if (!ready.value && kind !== '读取') return
-  if (kind === '清除' && !confirm('清除本机模型配置和密钥，并关闭邮箱 AI 授权和长期记忆？已存记忆会保留。')) return
+  if (kind === '清除' && !confirm('清除本机模型配置和密钥，并关闭长期记忆？已存记忆会保留。')) return
   busy.value = kind
   clearStatus()
   try {
@@ -58,7 +54,7 @@ async function action(kind: '读取' | '保存' | '测试' | '清除') {
       headers: { 'Content-Type': 'application/json', 'X-MailAgent': 'desktop' },
       body: kind === '读取' || kind === '清除' ? undefined : JSON.stringify({
         revision: saved.value?.revision ?? null, base_url: url.value.trim(), model: model.value.trim(),
-        api_key: key.value.trim() || null, account_ids: selected.value,
+        api_key: key.value.trim() || null,
       }),
     })
     const data = await response.json()
@@ -75,7 +71,6 @@ async function action(kind: '读取' | '保存' | '测试' | '清除') {
     if (saved.value) {
       url.value = saved.value.base_url
       model.value = saved.value.model
-      selected.value = [...saved.value.account_ids]
       const index = presets.findIndex(p => p[1].replace(/\/+$/, '') === url.value)
       provider.value = index < 0 ? presets.length - 1 : index
     } else {
@@ -83,8 +78,8 @@ async function action(kind: '读取' | '保存' | '测试' | '清除') {
       preset()
     }
     ready.value = true
-    if (kind === '保存') info.value = '配置已保存，已授权 ' + selected.value.length + ' 个邮箱。'
-    if (kind === '清除') info.value = '已清除配置并关闭全部授权。'
+    if (kind === '保存') info.value = '配置已保存。更换模型地址时需在「长期记忆」中重新确认。'
+    if (kind === '清除') info.value = '已清除配置并关闭长期记忆开关。'
   } catch {
     error.value = '无法连接本机服务，请重新打开设置。'
   } finally {
@@ -115,19 +110,13 @@ onMounted(() => {
         <label>服务地址 · Base URL<input v-model="url" type="url" required spellcheck="false"
           placeholder="https://…" @input="resetAddress(); provider = presets.length - 1"></label>
         <label>API Key<input v-model="key" type="password" autocomplete="new-password" spellcheck="false"
-          :required="!local && (!saved || changed)"
-          :placeholder="saved && !changed ? '留空保留原密钥' : local ? '本机服务无需密钥时可留空' : '输入当前服务的密钥'"></label>
+          :required="!isLocal(url) && (!saved || changed(url))"
+          :placeholder="saved && !changed(url) ? '留空保留原密钥' : isLocal(url) ? '本机服务无需密钥时可留空' : '输入当前服务的密钥'"></label>
         <p class="flex items-center gap-2"><LockKeyhole :size="15"/>密钥由当前 Windows 用户加密保存在本机。</p>
         <section>
-          <strong>允许使用 AI 的邮箱</strong>
-          <p v-if="changed">保存新地址会关闭长期记忆。请重新勾选邮箱，并在「长期记忆」中确认新地址。</p>
-          <p v-else-if="!boxes.length">绑定邮箱后可单独授权。</p>
-          <template v-else>
-            <p>摘要和聊天会按需将邮件或草稿内容发给模型，不包含附件。聊天涉及多个可用邮箱时，模型也会收到这些邮箱的地址。取消勾选并保存即可撤销授权。</p>
-            <label v-for="box in boxes" :key="box.id" class="account">
-              <input v-model="selected" type="checkbox" :value="box.id">{{ box.email }}
-            </label>
-          </template>
+          <strong>MCP 邮箱连接说明</strong>
+          <p v-if="changed(url)">保存新地址会关闭长期记忆开关，请在「长期记忆」中重新确认新地址。</p>
+          <p v-else>邮箱账户凭据由外部 <code>mcp-email-server</code> 独立管理（本机不再存储邮箱正文或授权码）。问答时通过标准 MCP 协议按需调用只读与草稿工具。</p>
         </section>
         <p>测试只发送「请只回答 OK」，可能产生少量费用。保存不会调用模型。</p>
       </fieldset>
@@ -157,8 +146,6 @@ select, input:not([type=checkbox]) { display: block; width: 100%; margin-top: 6p
   border: 1px solid #c6d6cf; border-radius: 9px; font-weight: 400; background: white; }
 input:focus, select:focus { outline: 3px solid #e3f4ed; border-color: var(--accent); }
 section { padding: 14px; background: #f2f7f4; border-radius: 10px; margin: 16px 0; font-size: 14px; }
-.account { display: flex; align-items: center; gap: 10px; margin-top: 10px; overflow-wrap: anywhere; }
-input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; flex-shrink: 0; }
 p { color: var(--muted); font-size: 13px; margin-top: 8px; }
 .error, .clear { color: #a23b2b; }
 .actions { margin-top: 18px; font-size: 14px; flex-wrap: wrap; }

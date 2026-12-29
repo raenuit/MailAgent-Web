@@ -3,8 +3,8 @@ import { computed } from 'vue'
 import type { UsageReport, Phase } from '../api/chat'
 
 const props = defineProps<{ usage: UsageReport, interrupted?: boolean }>()
-const labels = { main: '主问答', body: '正文核实', compression: '会话压缩' }
-const phases: Phase[] = ['main', 'body', 'compression']
+const labels = { main: '主问答', compression: '会话压缩' }
+const phases: Phase[] = ['main', 'compression']
 const breakdown = computed(() => phases.flatMap(key => {
   const group = props.usage.groups?.[key]
   return group ? [{ key, ...group }] : []
@@ -23,7 +23,6 @@ const rate = computed(() => {
   <div v-if="breakdown.length" class="usage">
     <strong>{{ usage.calls.length }} 次模型请求</strong>
     · 主问答 {{ usage.groups?.main?.count ?? 0 }}
-    · 批量 {{ (usage.groups?.body?.count ?? 0) }}
     · 压缩 {{ usage.groups?.compression?.count ?? 0 }}
     <div class="scroll"><table>
       <thead><tr><th>阶段</th><th>次数</th><th>输入</th><th>命中</th><th>未命中</th><th>输出</th></tr></thead>

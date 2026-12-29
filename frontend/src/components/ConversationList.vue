@@ -70,7 +70,7 @@ onBeforeUnmount(() => controller.abort())
           @click="confirming = row.conversation_id"><Trash2/></button>
       </div>
       <div v-if="confirming === row.conversation_id" class="confirm">
-        <p>将停止该会话的生成并永久删除本地问答记录。原邮件保留。</p>
+        <p>将停止该会话的生成并永久删除本机对话记录，不影响外部邮箱。</p>
         <button :disabled="loading" @click="confirming = ''">取消</button>
         <button :disabled="loading" @click="remove(row.conversation_id)">确认删除</button>
       </div>
