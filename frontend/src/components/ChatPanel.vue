@@ -75,6 +75,15 @@ function describeRound(round: ModelRound) {
 
 function describe(item: Activity) {
   if (item.kind === 'skill') return '已加载技能 · ' + item.name
+  if (item.kind === 'history') {
+    const label = item.tool === 'list_conversations'
+      ? '查看历史会话列表'
+      : item.tool === 'search_history'
+        ? '搜索历史记录'
+        : '读取历史会话'
+    return item.detail ? label + ' · ' + item.detail : label
+  }
+  if (item.kind === 'calculate') return item.detail ? '精确计算 · ' + item.detail : '精确计算'
   if (item.kind === 'mcp_search') return '搜索 MCP 工具 · ' + item.query
   if (item.kind === 'mcp_describe') return '查看 MCP 工具参数 · ' + item.tool
   return '调用 MCP 工具 · ' + item.tool

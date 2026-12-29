@@ -299,6 +299,7 @@ async def test_ask_mail_mcp_multiturn_context_memory_and_history_tools(tmp_path:
         skills = load_builtin_skills()
 
         c1 = MockModelClient(
+            _reply(("list_conversations", {}), ("search_history", {"keyword": "测试"}), ("calculate", {"expression": "1 + 2"})),
             _reply((CALL_TOOL_NAME, {"name": "get_emails_content", "arguments": {"account_name": "qq", "email_ids": ["1"]}})),
             _reply(text="第一轮已读完正文。"),
         )
@@ -307,6 +308,16 @@ async def test_ask_mail_mcp_multiturn_context_memory_and_history_tools(tmp_path:
         f1 = FollowUp(conversation_id=conv_id, request_id="1" * 32, expected_last_turn_id=None, compact=True)
         ans1 = await ask_mail_mcp(sessions, "读一下第一封", run=run1, follow=f1, skills=skills, bridge=bridge)
         assert ans1.text == "第一轮已读完正文。" and run1.turn_id is not None
+
+        emitted_activities = []
+        while not run1.queue.empty():
+            ev, payload = run1.queue.get_nowait()
+            if ev == "activity":
+                emitted_activities.append(payload)
+        assert {"kind": "history", "tool": "list_conversations"} in emitted_activities
+        assert {"kind": "history", "tool": "search_history", "detail": "测试"} in emitted_activities
+        assert {"kind": "calculate", "detail": "1 + 2"} in emitted_activities
+        assert {"kind": "mcp", "tool": "get_emails_content"} in emitted_activities
 
         tool_names = {t["function"]["name"] for t in c1.requests[0]["tools"]}
         assert {SEARCH_TOOLS_NAME, DESCRIBE_TOOL_NAME, CALL_TOOL_NAME, "calculate", "load_skill",

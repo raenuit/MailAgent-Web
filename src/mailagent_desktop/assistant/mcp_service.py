@@ -226,8 +226,21 @@ def build_mcp_hooks(
                 run.draft_saved = True
         if result.details.get("mail_sent"):
             state["mail_sent"] = True
-        if run and "activity" in result.details:
+        if not run:
+            return
+        if "activity" in result.details:
             run.pending_activity = result.details["activity"]
+        elif name == "list_conversations":
+            run.pending_activity = {"kind": "history", "tool": name}
+        elif name == "search_history":
+            kw = data.get("keyword") if isinstance(data, dict) and isinstance(data.get("keyword"), str) else ""
+            run.pending_activity = {"kind": "history", "tool": name, **({"detail": kw[:40]} if kw else {})}
+        elif name == "read_history":
+            ref = data.get("conversation_ref") if isinstance(data, dict) and isinstance(data.get("conversation_ref"), str) else ""
+            run.pending_activity = {"kind": "history", "tool": name, **({"detail": ref} if ref else {})}
+        elif name == "calculate":
+            expr = data.get("expression") if isinstance(data, dict) and isinstance(data.get("expression"), str) else ""
+            run.pending_activity = {"kind": "calculate", **({"detail": expr[:40]} if expr else {})}
 
     def no_fake_send_hook(text: str, stop_hook_active: bool) -> HookDecision:
         if stop_hook_active or state["mail_sent"] or not _has_affirmative_match(text, _FAKE_SEND_RE):

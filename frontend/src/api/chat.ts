@@ -8,6 +8,8 @@ export type Coverage = {
 
 export type Activity =
   | { kind: 'skill', name: string }
+  | { kind: 'history', tool: string, detail?: string }
+  | { kind: 'calculate', detail?: string }
   | { kind: 'mcp_search', query: string }
   | { kind: 'mcp_describe', tool: string }
   | { kind: 'mcp', tool: string }
