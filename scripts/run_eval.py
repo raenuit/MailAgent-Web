@@ -421,6 +421,18 @@ async def _run_chat_task(sessions, store: FakeMailStore, task: dict, *, skills, 
             )
             turn_logs.append({"action": "seed_qa_burst", **{k: step[k] for k in ("batch", "count", "chars_each")}})
             continue
+        if step.get("__action__") == "seed_prior_conversation":
+            prior_id = await create_conversation(sessions, scope)
+            await save_turn(
+                sessions, scope, prior_id,
+                request_id=uuid4().hex,
+                expected_last_turn_id=None,
+                question=step["question"],
+                answer=step["answer"],
+                dream_allowed=False,
+            )
+            turn_logs.append({"action": "seed_prior_conversation", "title": step["question"][:40]})
+            continue
         if step.get("__action__") == "manual_edit_draft":
             store.manual_edit_draft(turn_marker := step["marker"])
             turn_logs.append({"action": "manual_edit_draft", "marker": turn_marker})

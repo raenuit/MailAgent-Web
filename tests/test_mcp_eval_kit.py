@@ -24,7 +24,7 @@ pytestmark = pytest.mark.anyio
 def test_eval_tasks_migrated_and_no_legacy_tools():
     tasks = load_tasks("all")
     validate_tasks(tasks)
-    assert len(tasks) == 45
+    assert len(tasks) == 47
     assert {t["suite"] for t in tasks} == {"short", "long", "memory", "mcp"}
     assert not any(t["id"] == "M05" for t in tasks)
     l02 = next(t for t in tasks if t["id"] == "L02")
@@ -107,7 +107,7 @@ async def test_seed_eval_db_creates_seven_tables(tmp_path):
 
 async def test_run_eval_dry_run_passes_all_mcp_tasks_with_unwrapped_trajectory():
     summary = await run_dry_run(suite="all")
-    assert summary["validated_total"] == 45
+    assert summary["validated_total"] == 47
     assert summary["executed_total"] == 4
     assert summary["passed"] == 4 and summary["failed"] == 0
     mcp04 = next(r for r in summary["results"] if r["id"] == "MCP04")

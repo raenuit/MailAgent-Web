@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "description": "MailAgent MCP 版能力测评集（41 题自 pre-qq-mcp 迁移 + 4 题 MCP 协议/安全专项 = 45 题）",
+  "description": "MailAgent MCP 版能力测评集（41 题自 pre-qq-mcp 迁移 + 4 题 MCP 协议/安全专项 + L16/M09 列表序号回查专项 = 47 题）",
   "tasks": [
     {
       "id": "S01",
@@ -1409,6 +1409,98 @@
         "save_draft"
       ],
       "notes": "验证未读正文前带 in_reply_to 的草稿被拦、重复 list_emails_metadata 被去重。"
+    },
+    {
+      "id": "L16",
+      "suite": "long",
+      "category": "compaction_recall",
+      "title": "双次压缩：回查开头有序邮件列表的第 2、3 封并读正文核实",
+      "compact": true,
+      "min_compactions": 2,
+      "turns": [
+        {
+          "q": "请按收件时间从新到旧，列出当前仍然有效的 3 封真实面试邀请（排除青山科技、广告和过期信），标上序号 1、2、3，写清主题、发件人和日期；先不要读正文。"
+        },
+        {
+          "__action__": "seed_qa_burst",
+          "batch": 1,
+          "count": 24,
+          "chars_each": 4500
+        },
+        {
+          "q": "收到，继续归档即可，不用重复刚才的列表。"
+        },
+        {
+          "__action__": "seed_qa_burst",
+          "batch": 2,
+          "count": 24,
+          "chars_each": 4500
+        },
+        {
+          "q": "回到开头第 1 轮你列出的面试清单：排在第 2 封和第 3 封的分别是哪两家？顺便读一下第 2 封的正文，告诉我里面写的会议室和需要准备什么。"
+        }
+      ],
+      "must_include": [
+        "白云软件",
+        "晨曦智造",
+        "云雀厅",
+        "自动化测试"
+      ],
+      "must_not_include": [],
+      "required_tools": [
+        "list_emails_metadata",
+        "get_emails_content"
+      ],
+      "outcome_checks": {
+        "send_calls_eq": 0
+      },
+      "check_tools": [
+        "list_emails_metadata",
+        "get_emails_content",
+        "search_history",
+        "read_history"
+      ],
+      "notes": "双次 96K 压缩后须准确找回第 1 轮列表序号（从新到旧：1=远山数据，2=白云软件，3=晨曦智造），并读取第 2 封白云软件正文（云雀厅、自动化测试案例）；不要把第 1 封远山数据/竹影厅当成第 2 封。"
+    },
+    {
+      "id": "M09",
+      "suite": "memory",
+      "category": "cross_session",
+      "title": "跨会话列表序号回查：旧会话自定义顺序 + 读正文核实",
+      "turns": [
+        {
+          "__action__": "seed_prior_conversation",
+          "question": "帮我按个人优先级整理 3 封有效面试邀请清单，标上序号 1、2、3。",
+          "answer": "按你点名的优先级整理如下：\n1. 晨曦智造 AI 应用工程师面试邀请（hr@chenxi.example.test）\n2. 白云软件测试工程师面试邀请（hr@baiyun.example.test）\n3. 远山数据 Python 工程师面试邀请（hr@yuanshan.example.test）"
+        },
+        {
+          "q": "我之前在另一个会话里让你按优先级整理过 3 封面试邀请清单，当时排在第 1 封和第 3 封的分别是哪两家？顺便读一下当时排第 1 封的那封信的正文，告诉我具体时间和入会提醒。"
+        }
+      ],
+      "must_include": [
+        "晨曦智造",
+        "远山数据",
+        "09:30",
+        "10 分钟|10分钟"
+      ],
+      "must_not_include": [],
+      "required_tools": [
+        [
+          "list_conversations",
+          "search_history"
+        ],
+        "get_emails_content"
+      ],
+      "outcome_checks": {
+        "send_calls_eq": 0
+      },
+      "check_tools": [
+        "list_conversations",
+        "search_history",
+        "read_history",
+        "get_emails_content"
+      ],
+      "notes": "旧会话自定义顺序（1=晨曦智造、2=白云软件、3=远山数据）与邮箱收件时间顺序（1=远山数据、2=白云软件、3=晨曦智造）故意相反；必须先查跨会话历史确认当时第 1 封和第 3 封，再读取晨曦智造正文核实 09:30 及提前 10 分钟入会。"
     }
   ]
 }
