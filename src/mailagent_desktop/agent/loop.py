@@ -31,6 +31,8 @@ def _independent_read(agent, call):
     name = call.function.name
     if not agent.parallel_reads or name not in agent.names:
         return False
+    if agent.can_parallel is not None:
+        return bool(agent.can_parallel(call))
     if name == "search_mail":
         # 续页依赖已有缓存及其淘汰顺序。无效参数仍交给工具按常规方式报错。
         try:

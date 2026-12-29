@@ -17,6 +17,7 @@ class Agent:
     def __init__(self, model: ModelClient, tools: list[ChatCompletionToolParam],
                  execute: Callable[[ChatCompletionMessageToolCall], Awaitable[ToolResult | PreparedRead]], *,
                  parallel_reads: bool = True,
+                 can_parallel: Callable[[ChatCompletionMessageToolCall], bool] | None = None,
                  hooks: HookRegistry | None = None,
                  on_delta: DeltaHandler | None = None):
         self._task: asyncio.Task | None = None
@@ -28,6 +29,7 @@ class Agent:
         self.names = {tool["function"]["name"] for tool in tools}
         self.execute = execute
         self.parallel_reads = parallel_reads
+        self.can_parallel = can_parallel
         self.messages: list[ChatCompletionMessageParam] = []
         self.protected_batches: set[int] = set()
         self.seq_by_index: list[int | None] = []

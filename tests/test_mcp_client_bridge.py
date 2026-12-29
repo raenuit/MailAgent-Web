@@ -337,6 +337,74 @@ async def test_ask_mail_mcp_multiturn_context_memory_and_history_tools(tmp_path:
         await engine.dispose()
 
 
+async def test_parallel_read_only_mcp_calls_and_serial_writes():
+    import asyncio
+    from mcp import types
+
+    in_flight = 0
+    max_in_flight = 0
+    save_draft_overlap = False
+    both_started = asyncio.Event()
+    list_started = 0
+    order: list[str] = []
+
+    async def handler(name, args):
+        nonlocal in_flight, max_in_flight, save_draft_overlap, list_started
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if name == "save_draft" and in_flight > 1:
+            save_draft_overlap = True
+        try:
+            if name == "list_emails_metadata":
+                box = args.get("mailbox", "default")
+                order.append(f"start:{box}")
+                list_started += 1
+                if list_started == 2:
+                    both_started.set()
+                await asyncio.wait_for(both_started.wait(), timeout=2.0)
+                return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps({"mailbox": box}))])
+            order.append(f"start:{name}")
+            await asyncio.sleep(0.01)
+            return types.CallToolResult(content=[types.TextContent(type="text", text='{"saved":true}')])
+        finally:
+            in_flight -= 1
+
+    bridge = make_fake_bridge(("list_emails_metadata", "save_draft"), handler=handler)
+    client = MockModelClient(
+        _reply(
+            (CALL_TOOL_NAME, {"name": "list_emails_metadata", "arguments": {"account_name": "qq", "mailbox": "INBOX"}}),
+            (CALL_TOOL_NAME, {"name": "list_emails_metadata", "arguments": {"account_name": "qq", "mailbox": "Sent"}}),
+            (CALL_TOOL_NAME, {"name": "save_draft", "arguments": {"account_name": "qq", "subject": "hi", "body": "ok"}}),
+        ),
+        _reply(text="完成。"),
+    )
+    answer = await run_mcp_agent(client, bridge, "并发查收发件并建草稿", progressive=True)
+    assert answer.text == "完成。"
+    assert max_in_flight == 2
+    assert save_draft_overlap is False
+    # 返回消息仍按模型申请顺序排列（INBOX -> Sent -> save_draft）
+    tool_msgs = [m for m in client.requests[1]["messages"] if m.get("role") == "tool"]
+    assert "INBOX" in tool_msgs[0]["content"]
+    assert "Sent" in tool_msgs[1]["content"]
+    assert "saved" in tool_msgs[2]["content"]
+
+    # 同一并发批次出现两条完全相同的 list_emails_metadata 时，第 2 条仍会被 search_dedup_guard 拦截。
+    dedup_bridge = make_fake_bridge(("list_emails_metadata",))
+    dup_args = {"account_name": "qq", "mailbox": "Sent", "page_size": 3}
+    dup_client = MockModelClient(
+        _reply(
+            (CALL_TOOL_NAME, {"name": "list_emails_metadata", "arguments": dup_args}),
+            (CALL_TOOL_NAME, {"name": "list_emails_metadata", "arguments": dup_args}),
+        ),
+        _reply(text="只查了一次。"),
+    )
+    dup_answer = await run_mcp_agent(dup_client, dedup_bridge, "同批重复查", progressive=True)
+    assert dup_answer.text == "只查了一次。"
+    assert len(dedup_bridge.session.calls) == 1
+    dup_msgs = [m for m in dup_client.requests[1]["messages"] if m.get("role") == "tool"]
+    assert "完全相同的 list_emails_metadata" in dup_msgs[1]["content"]
+
+
 async def test_fastapi_status_and_mcp_status_endpoints(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("MAILAGENT_DATA_DIR", str(tmp_path))
     app = create_app()
