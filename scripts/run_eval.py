@@ -1041,6 +1041,7 @@ async def run_live(
     report_items: list[dict] = []
     judge_note = None
     orig_cls = model_settings.OpenAIClient
+    orig_client_fn = model_settings._client
 
     def _save_ckpt(item: dict) -> None:
         with ckpt_path.open("a", encoding="utf-8") as fh:
@@ -1057,6 +1058,11 @@ async def run_live(
         model_settings.OpenAIClient = lambda **kw: orig_cls(
             api_key=api_key, base_url=endpoint, model=model,
         )
+
+        async def _eval_client(_url, _m, _key, _blob):
+            return orig_cls(api_key=api_key, base_url=endpoint, model=model)
+
+        model_settings._client = _eval_client
         try:
             for task in chat_tasks:
                 trials = []
@@ -1130,6 +1136,7 @@ async def run_live(
                         print(f"  -> [{r['id']}] {'PASS' if r['passed'] else 'FAIL'} ({r['dream_status']})", flush=True)
         finally:
             model_settings.OpenAIClient = orig_cls
+            model_settings._client = orig_client_fn
 
         if judge:
             print(f"[JUDGE] 正在对 {len(all_trials_flat)} 条运行记录自动打分 ...", flush=True)
