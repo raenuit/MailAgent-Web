@@ -101,6 +101,7 @@ async def test_add_account_inits_catalog_and_pipes_secret_via_stdin(monkeypatch,
         password="SUPER_SECRET_AUTH_CODE",
         imap_host="imap.qq.com",
         smtp_host="smtp.qq.com",
+        drafts_mailbox="Drafts",
     )
     res = await mcp_accounts.add_account(payload, config=cfg)
     assert res["name"] == "123456"
@@ -109,6 +110,7 @@ async def test_add_account_inits_catalog_and_pipes_secret_via_stdin(monkeypatch,
     add_args, add_stdin = next((a, s) for a, s in calls if a[1:3] == ("account", "add"))
     assert "SUPER_SECRET_AUTH_CODE" not in " ".join(add_args)
     assert "--password-stdin" in add_args
+    assert "--drafts-mailbox" in add_args and add_args[add_args.index("--drafts-mailbox") + 1] == "Drafts"
     assert add_stdin == "SUPER_SECRET_AUTH_CODE\nSUPER_SECRET_AUTH_CODE\n"
 
     # IMAP-only account sends only 1 secret line.

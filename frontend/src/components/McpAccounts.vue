@@ -32,6 +32,7 @@ const smtpPort = ref(465)
 const smtpSsl = ref(true)
 const smtpStarttls = ref(false)
 const smtpPassword = ref('')
+const draftsMailbox = ref('')
 
 const matchedPreset = ref<EmailPreset | null>(null)
 const showAdvanced = ref(false)
@@ -61,6 +62,7 @@ function onEmailInput() {
     smtpPort.value = preset.smtp_port
     smtpSsl.value = preset.smtp_ssl
     smtpStarttls.value = preset.smtp_starttls
+    draftsMailbox.value = preset.drafts_mailbox ?? ''
   } else {
     matchedPreset.value = null
     if (email.value.includes('@') && !imapHost.value) {
@@ -94,6 +96,7 @@ function resetForm() {
   smtpSsl.value = true
   smtpStarttls.value = false
   smtpPassword.value = ''
+  draftsMailbox.value = ''
   matchedPreset.value = null
   showAdvanced.value = false
 }
@@ -121,6 +124,7 @@ async function submitAdd() {
       smtp_ssl: smtpSsl.value,
       smtp_starttls: smtpStarttls.value,
       smtp_password: smtpPassword.value || undefined,
+      drafts_mailbox: draftsMailbox.value.trim() || undefined,
     })
     password.value = ''
     smtpPassword.value = ''
@@ -278,6 +282,10 @@ onMounted(() => {
             <label>
               独立 SMTP 授权码（选填，留空则与收信相同）
               <input v-model="smtpPassword" type="password" autocomplete="new-password" spellcheck="false">
+            </label>
+            <label>
+              草稿箱文件夹（选填，QQ 邮箱自动填入 Drafts）
+              <input v-model="draftsMailbox" placeholder="留空自动识别；QQ 邮箱填 Drafts" spellcheck="false">
             </label>
           </details>
         </fieldset>

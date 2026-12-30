@@ -10,6 +10,7 @@ export type EmailPreset = {
   smtp_port: number
   smtp_ssl: boolean
   smtp_starttls: boolean
+  drafts_mailbox?: string
   hint: string
 }
 
@@ -46,6 +47,7 @@ export type AccountCreatePayload = {
   smtp_ssl: boolean
   smtp_starttls: boolean
   smtp_password?: string
+  drafts_mailbox?: string
 }
 
 export type AccountRemoveResult = {

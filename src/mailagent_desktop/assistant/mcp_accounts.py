@@ -39,6 +39,7 @@ EMAIL_PRESETS: tuple[dict[str, Any], ...] = (
         "smtp_port": 465,
         "smtp_ssl": True,
         "smtp_starttls": False,
+        "drafts_mailbox": "Drafts",
         "hint": "密码请填写 QQ 邮箱设置中生成的 16 位 IMAP/SMTP 授权码。",
     },
     {
@@ -147,6 +148,7 @@ class AccountCreateInput(BaseModel):
     smtp_ssl: bool = True
     smtp_starttls: bool = False
     smtp_password: str | None = Field(default=None, max_length=512)
+    drafts_mailbox: str | None = Field(default=None, max_length=255)
 
     @field_validator("email")
     @classmethod
@@ -191,6 +193,15 @@ class AccountCreateInput(BaseModel):
         if v is None or v == "":
             return None
         return _clean_secret(v)
+
+    @field_validator("drafts_mailbox")
+    @classmethod
+    def _validate_drafts_mailbox(cls, v: str | None) -> str | None:
+        if v is None or v == "":
+            return None
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+            raise ValueError("草稿箱文件夹名称不能包含控制字符")
+        return v
 
 
 class AccountTestInput(BaseModel):
@@ -366,6 +377,8 @@ async def add_account(payload: AccountCreateInput, config: MCPServerConfig | Non
         "--imap-starttls" if payload.imap_starttls else "--no-imap-starttls",
         "--password-stdin",
     ]
+    if payload.drafts_mailbox:
+        args.extend(["--drafts-mailbox", payload.drafts_mailbox])
     if payload.smtp_host:
         args.extend([
             "--smtp-host", payload.smtp_host,
