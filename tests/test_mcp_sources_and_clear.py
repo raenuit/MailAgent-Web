@@ -514,3 +514,10 @@ async def test_draft_attachment_upload_remove_and_cleanup(tmp_path: Path, monkey
             assert (await bare.post("/api/assistant/mcp-draft/attachments/remove", json={
                 "account_name": "qq", "email_id": "78", "expected_revision": "rev-2", "attachment_id": "outer:1",
             })).status_code == 403
+
+        # 安全校验失败文案不再误报为「未放行目录」
+        from mailagent_desktop.assistant.router import _draft_tool_error
+        err_acl = _draft_tool_error(ToolError("Local attachment could not be opened safely"))
+        assert err_acl.status_code == 502 and "安全校验" in err_acl.detail
+        err_pol = _draft_tool_error(ToolError("Local attachment path is outside the allowed source directories"))
+        assert err_pol.status_code == 502 and "未放行" in err_pol.detail

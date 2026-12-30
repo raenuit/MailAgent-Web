@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path as FilePath
 import re
 import shutil
@@ -183,7 +184,16 @@ def _sanitize_upload_filename(raw_name: str | None) -> str:
 
 
 def _draft_upload_root() -> FilePath:
-    root = database_path().resolve().parent / "draft_uploads"
+    override = os.getenv("MAILAGENT_DRAFT_UPLOAD_DIR", "").strip()
+    if override:
+        root = FilePath(override).expanduser().resolve()
+    elif os.getenv("MAILAGENT_DATA_DIR", "").strip():
+        root = database_path().resolve().parent / "draft_uploads"
+    elif os.name == "nt" and os.getenv("LOCALAPPDATA", "").strip():
+        # mcp-email-server 在 Windows 上会逐级校验父目录 ACL；使用当前用户私有的 LOCALAPPDATA 目录。
+        root = FilePath(os.environ["LOCALAPPDATA"]).resolve() / "MailAgent-MCP" / "draft_uploads"
+    else:
+        root = database_path().resolve().parent / "draft_uploads"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -228,7 +238,12 @@ def _draft_tool_error(exc: ToolError) -> HTTPException:
     lower = msg.lower()
     if "conflict" in lower or "revision" in lower or "版本冲突" in msg:
         return HTTPException(409, "草稿已被修改，请点击「刷新草稿」核对最新内容后再操作。")
-    if any(tok in lower for tok in ("local attachment", "source director", "disabled by policy", "outside the allowed")):
+    if "could not be opened safely" in lower:
+        return HTTPException(
+            502,
+            "附件暂存文件未通过外部邮箱服务安全校验（例如目录权限对其他账户可写），请确认附件暂存目录位于当前用户私有目录下。",
+        )
+    if any(tok in lower for tok in ("source director", "disabled by policy", "outside the allowed")):
         return HTTPException(
             502,
             "外部邮箱服务未放行本机附件目录，请检查 mcp-email-server 的 local_attachment_access 与 attachment_source_directories 设置。",
