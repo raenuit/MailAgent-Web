@@ -1,0 +1,228 @@
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from mcp import types
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from mailagent_desktop.assistant.context_manager import ContextManager
+from mailagent_desktop.assistant.history import HistoryScope, conversation_page, save_turn
+from mailagent_desktop.assistant.mcp_client import CALL_TOOL_NAME
+from mailagent_desktop.assistant.mcp_sources import extract_sources_from_items
+from mailagent_desktop.assistant.models import ChatContextItem, ChatContextState, ChatConversation, ModelSettings
+from mailagent_desktop.storage.database import create_engine, init_database
+from mailagent_desktop.web.app import create_app
+from mcp_helpers import ORIGIN, make_fake_bridge
+
+pytestmark = pytest.mark.anyio
+
+
+def test_extract_sources_unwraps_call_mcp_tool_and_dedups():
+    rows = [
+        ("assistant", None, None, json.dumps({
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "tc1",
+                    "function": {
+                        "name": CALL_TOOL_NAME,
+                        "arguments": json.dumps({
+                            "name": "list_emails_metadata",
+                            "arguments": {"account_name": "qq", "mailbox": "INBOX"},
+                        }),
+                    },
+                },
+                {
+                    "id": "tc2",
+                    "function": {
+                        "name": CALL_TOOL_NAME,
+                        "arguments": json.dumps({
+                            "name": "get_emails_content",
+                            "arguments": {"account_name": "qq", "email_ids": ["10"]},
+                        }),
+                    },
+                },
+            ],
+        })),
+        ("tool", CALL_TOOL_NAME, "tc1", json.dumps({
+            "role": "tool",
+            "tool_call_id": "tc1",
+            "content": json.dumps({
+                "mailbox": "INBOX",
+                "emails": [
+                    {"email_id": "10", "subject": "测试主题一", "sender": "a@test.com", "date": "2026-12-29T10:00:00Z"},
+                    {"email_id": "11", "subject": "测试主题二", "sender": "b@test.com", "date": "2026-12-28T10:00:00Z"},
+                ],
+            }),
+        })),
+        ("tool", CALL_TOOL_NAME, "tc2", json.dumps({
+            "role": "tool",
+            "tool_call_id": "tc2",
+            "content": json.dumps({
+                "mailbox": "INBOX",
+                "emails": [
+                    {"email_id": "10", "subject": "测试主题一", "sender": "a@test.com", "date": "2026-12-29T10:00:00Z", "body": "SECRET BODY"},
+                ],
+            }),
+        })),
+    ]
+    sources = extract_sources_from_items(rows)
+    assert len(sources) == 2
+    assert sources[0]["email_id"] == "10" and sources[0]["account_name"] == "qq"
+    assert sources[0]["mailbox"] == "INBOX"
+    assert "body" not in sources[0]
+    assert sources[1]["email_id"] == "11"
+
+
+async def test_logical_clear_preserves_raw_payload_and_history_sources(tmp_path: Path):
+    db_path = tmp_path / "mailagent_mcp.sqlite3"
+    init_database(db_path)
+    engine = create_engine(db_path)
+    try:
+        sessions = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        conv_id = "c" * 32
+        async with sessions.begin() as db:
+            db.add(ModelSettings(id=1, revision="r1", base_url="http://127.0.0.1:9999/v1", model="mock", key_ciphertext=b""))
+            db.add(ChatConversation(id=conv_id, title="测试逻辑清理", confirmed_base_url="http://127.0.0.1:9999/v1"))
+
+        raw_list_json_padded = json.dumps({
+            "mailbox": "INBOX",
+            "emails": [{"email_id": "42", "subject": "重要面试通知邮件", "sender": "hr@test.com", "date": "2026-12-29T08:00:00Z"}],
+            "pad": "x" * 600,
+        }, ensure_ascii=False)
+        turn_items = [
+            {
+                "role": "assistant",
+                "tool_name": None,
+                "tool_call_id": None,
+                "payload": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": CALL_TOOL_NAME,
+                            "arguments": json.dumps({"name": "list_emails_metadata", "arguments": {"account_name": "qq", "mailbox": "INBOX"}}),
+                        },
+                    }],
+                },
+            },
+            {
+                "role": "tool",
+                "tool_name": CALL_TOOL_NAME,
+                "tool_call_id": "call_1",
+                "payload": {"role": "tool", "tool_call_id": "call_1", "content": raw_list_json_padded},
+            },
+            {
+                "role": "assistant",
+                "tool_name": None,
+                "tool_call_id": None,
+                "payload": {"role": "assistant", "content": "收到：重要面试通知邮件"},
+            },
+        ]
+        scope = HistoryScope("r1")
+        # 与真实运行路径一致：首轮先调用 ContextManager.load 初始化空 state。
+        await ContextManager.load(sessions, scope, conv_id, compact=True, expected_last_turn_id=None)
+        t1_id = await save_turn(
+            sessions, scope, conv_id,
+            request_id="req1", expected_last_turn_id=None,
+            question="有哪些面试邮件？", answer="找到：重要面试通知邮件",
+            context_write=dict(expected_generation=0, question_text="有哪些面试邮件？", turn_items=turn_items),
+        )
+        # 第二轮把第一轮 seq=3 的工具结果标为逻辑清理（模拟 64K 清理）
+        await save_turn(
+            sessions, scope, conv_id,
+            request_id="req2", expected_last_turn_id=t1_id,
+            question="继续", answer="好的",
+            context_write=dict(
+                expected_generation=0,
+                question_text="继续",
+                turn_items=[{"role": "assistant", "tool_name": None, "tool_call_id": None, "payload": {"role": "assistant", "content": "好的"}}],
+                cleared_seqs={3},
+                cleared_tool_ids={"call_1"},
+            ),
+        )
+
+        # 1. SQLite 里原始 payload_json 完整保留（未被覆盖成 [cleared]），仅 is_cleared=True
+        async with sessions() as db:
+            row = await db.get(ChatContextItem, (conv_id, 3))
+            assert row.is_cleared is True
+            assert "重要面试通知邮件" in row.payload_json
+            assert "[cleared]" not in row.payload_json
+            state = await db.get(ChatContextState, conv_id)
+            assert "call_1" in json.loads(state.cleared_tool_ids_json)
+
+        # 2. ContextManager.load 装填给大模型时，逻辑占位成 [cleared] 并标记 sticky
+        loaded = await ContextManager.load(sessions, scope, conv_id, compact=True, expected_last_turn_id=t1_id + 1)
+        assert loaded.messages[2]["content"].startswith("[cleared]")
+        assert 2 in loaded.sticky_indices
+
+        # 3. 翻历史页面时，依然能从原始 payload_json 提取出 [✉] 来源元信息！
+        page = await conversation_page(sessions, conv_id)
+        t1_view = next(t for t in page["turns"] if t["id"] == t1_id)
+        assert len(t1_view["sources"]) == 1
+        assert t1_view["sources"][0]["subject"] == "重要面试通知邮件"
+        assert t1_view["sources"][0]["email_id"] == "42"
+    finally:
+        await engine.dispose()
+
+
+async def test_mcp_email_preview_endpoint(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MAILAGENT_DATA_DIR", str(tmp_path))
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        async def handler(name, args):
+            if args.get("email_ids") == ["missing"]:
+                return types.CallToolResult(content=[types.TextContent(type="text", text='{"mailbox":"INBOX","emails":[]}')])
+            return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps({
+                "mailbox": "INBOX",
+                "emails": [{
+                    "email_id": "9",
+                    "subject": "预览测试信",
+                    "sender": "sender@test.com",
+                    "to": ["me@test.com"],
+                    "cc": [],
+                    "date": "2026-12-30T01:00:00Z",
+                    "body": "这是正文内容",
+                    "attachments": [{"filename": "plan.pdf", "size": 2048}],
+                }],
+            }, ensure_ascii=False))])
+
+        bridge = make_fake_bridge(("get_emails_content",), handler=handler)
+
+        async def _fake_get_bridge(_cfg=None):
+            return bridge
+
+        app.state.mcp_pool.get_bridge = _fake_get_bridge
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=ORIGIN,
+            headers={"Origin": ORIGIN, "X-MailAgent": "desktop"},
+        ) as client:
+            r = await client.post("/api/assistant/mcp-email", json={
+                "account_name": "qq",
+                "email_id": "9",
+                "mailbox": "INBOX",
+                "mailbox_role": "inbox",
+            })
+            assert r.status_code == 200
+            data = r.json()
+            assert data["subject"] == "预览测试信"
+            assert data["body"] == "这是正文内容"
+            assert data["attachments"] == [{"name": "plan.pdf", "size": 2048}]
+            # 强制 mark_as_read=False 且不把 mailbox 与 mailbox_role 同时下发
+            sent_name, sent_args = bridge.session.calls[-1]
+            assert sent_name == "get_emails_content"
+            assert sent_args["mark_as_read"] is False
+            assert "mailbox" in sent_args and "mailbox_role" not in sent_args
+
+            nf = await client.post("/api/assistant/mcp-email", json={"account_name": "qq", "email_id": "missing"})
+            assert nf.status_code == 404
+
+        # CSRF 校验：缺请求头拒绝
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as bare:
+            denied = await bare.post("/api/assistant/mcp-email", json={"account_name": "qq", "email_id": "9"})
+            assert denied.status_code == 403

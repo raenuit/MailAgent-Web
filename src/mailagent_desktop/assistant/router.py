@@ -19,6 +19,7 @@ from .history import HistoryConflict, HistoryScope, create_conversation
 from .mcp_client import MCPBridgePool
 from .mcp_service import ask_mail_mcp
 from .models import ModelSettings
+from mailagent_desktop.agent.tools import ToolError
 
 router = APIRouter(prefix="/api/assistant")
 
@@ -52,6 +53,72 @@ def _accounts_lock(request: Request) -> asyncio.Lock:
 
 
 AccountKey = Annotated[str, Path(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$")]
+
+
+class EmailPreviewInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+    account_name: str = Field(min_length=1, max_length=64)
+    email_id: str = Field(min_length=1, max_length=128)
+    mailbox: str | None = Field(default=None, max_length=255)
+    mailbox_role: str | None = Field(default=None, max_length=64)
+
+
+@router.post("/mcp-email")
+async def preview_mcp_email(request: Request):
+    try:
+        payload = EmailPreviewInput.model_validate_json(await request.body())
+    except ValueError:
+        raise HTTPException(422, "无效的邮件定位参数。") from None
+    pool: MCPBridgePool | None = getattr(request.app.state, "mcp_pool", None)
+    if pool is None:
+        raise HTTPException(503, "MCP 服务尚未初始化。")
+    args: dict[str, object] = {
+        "account_name": payload.account_name,
+        "email_ids": [payload.email_id],
+        "mark_as_read": False,
+    }
+    if payload.mailbox:
+        args["mailbox"] = payload.mailbox
+    elif payload.mailbox_role:
+        args["mailbox_role"] = payload.mailbox_role
+    try:
+        bridge = await pool.get_bridge()
+        result = await bridge.call_tool("get_emails_content", json.dumps(args, ensure_ascii=False))
+    except ToolError as exc:
+        raise HTTPException(502, str(exc)) from None
+    except Exception:
+        raise HTTPException(502, "无法连接外部邮箱服务读取正文，请确认 mcp-email-server 正常运行。") from None
+    try:
+        parsed = json.loads(result.content)
+    except ValueError:
+        raise HTTPException(502, "邮箱服务返回的正文格式无法解析。") from None
+    emails = parsed.get("emails") if isinstance(parsed, dict) else None
+    if not isinstance(emails, list) or not emails or not isinstance(emails[0], dict):
+        raise HTTPException(404, "未找到该邮件，可能已被移动或删除。")
+    item = emails[0]
+    raw_atts = item.get("attachments")
+    attachments = []
+    if isinstance(raw_atts, list):
+        for att in raw_atts:
+            if isinstance(att, dict):
+                attachments.append({
+                    "name": str(att.get("filename") or att.get("name") or "未命名附件"),
+                    "size": att.get("size"),
+                })
+            elif isinstance(att, str) and att.strip():
+                attachments.append({"name": att.strip(), "size": None})
+    return {
+        "account_name": payload.account_name,
+        "mailbox": str(parsed.get("mailbox") or payload.mailbox or payload.mailbox_role or "INBOX"),
+        "email_id": str(item.get("email_id") or payload.email_id),
+        "subject": str(item.get("subject") or "（无主题）"),
+        "sender": str(item.get("sender") or ""),
+        "to": item.get("to") if isinstance(item.get("to"), list) else [],
+        "cc": item.get("cc") if isinstance(item.get("cc"), list) else [],
+        "date": str(item.get("date") or ""),
+        "body": str(item.get("body") or item.get("text") or ""),
+        "attachments": attachments,
+    }
 
 
 @router.get("/mcp-accounts")
@@ -268,6 +335,7 @@ async def _answer(sessions, data: Question, run: ChatRun, skills: SkillRegistry,
             requests=answer.model_requests + run.compression_calls,
             tools=answer.tool_calls,
             draft_saved=run.draft_saved,
+            sources=run.sources,
             **extra,
         )
     except HistoryConflict as exc:

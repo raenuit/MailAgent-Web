@@ -299,6 +299,10 @@ class ContextManager:
                     last_assistant_idx = len(messages)
                 if item.role == "tool":
                     if item.is_cleared:
+                        # 数据库保留原始工具返回，仅在装填给大模型时做逻辑 [cleared] 占位。
+                        short = _clear_payload(item.tool_name, payload.get("content"))
+                        if short is not None:
+                            payload["content"] = short
                         sticky_indices.add(len(messages))
                     if item.tool_name in EXCLUDE_TOOLS and last_assistant_idx is not None:
                         protected_indices.add(last_assistant_idx)
@@ -356,8 +360,6 @@ class ContextManager:
                     continue
                 short = _clear_payload(row.tool_name, payload.get("content"))
                 if short is not None:
-                    payload["content"] = short
-                    row.payload_json = json.dumps(payload, ensure_ascii=False)
                     row.is_cleared = True
                     if row.tool_call_id:
                         persisted_cleared.add(row.tool_call_id)

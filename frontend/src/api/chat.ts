@@ -25,8 +25,31 @@ export type UsageReport = {
     count: number, unknown: number, totals: Tokens | null
   }>>, compression_calls?: number, totals: Tokens | null, calls: (Tokens | null)[]
 }
+export type EmailSource = {
+  account_name: string
+  mailbox?: string | null
+  mailbox_role?: string | null
+  email_id: string
+  subject: string
+  sender: string
+  date: string
+}
+
+export type EmailDetail = {
+  account_name: string
+  mailbox: string
+  email_id: string
+  subject: string
+  sender: string
+  to: string[]
+  cc: string[]
+  date: string
+  body: string
+  attachments: { name: string, size?: number | null }[]
+}
+
 export type Turn = {
-  usage?: UsageReport, id: number, history_bytes: number, question: string, answer: string
+  usage?: UsageReport, id: number, history_bytes: number, question: string, answer: string, sources?: EmailSource[]
 }
 export type ConversationRow = { conversation_id: string, title: string, updated_at: string }
 export type ConversationPage = Conversation & {
@@ -56,7 +79,7 @@ type Frame =
   | { event: 'progress', step: string, turn: number }
   | { event: 'delta', text: string }
   | ({ event: 'coverage' } & Coverage)
-  | { event: 'done', text: string, requests: number, tools: number, draft_saved?: boolean, turn_id?: number, history_budget?: number, history_bytes?: number }
+  | { event: 'done', text: string, requests: number, tools: number, draft_saved?: boolean, sources?: EmailSource[], turn_id?: number, history_budget?: number, history_bytes?: number }
   | { event: 'error', message: string, code: string }
 
 const endpoint = '/api/assistant/chat'
@@ -66,6 +89,31 @@ const headers = { 'Content-Type': 'application/json', 'X-MailAgent': 'desktop' }
 export function cancelChat(run_id: string) {
   void fetch(endpoint + '/cancel', { method: 'POST', headers, body: JSON.stringify({ run_id }),
     keepalive: true }).catch(() => {})
+}
+
+export async function fetchEmailDetail(source: EmailSource, signal?: AbortSignal): Promise<EmailDetail> {
+  const response = await fetch('/api/assistant/mcp-email', {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json', 'X-MailAgent': 'desktop' },
+    body: JSON.stringify({
+      account_name: source.account_name,
+      email_id: source.email_id,
+      mailbox: source.mailbox ?? null,
+      mailbox_role: source.mailbox_role ?? null,
+    }),
+  })
+  if (!response.ok) {
+    let detail = '读取邮件正文失败，请稍后重试'
+    try {
+      const body = await response.json()
+      if (typeof body?.detail === 'string') detail = body.detail
+    } catch {
+      // ignore non-JSON
+    }
+    throw new ChatServiceError(detail)
+  }
+  return response.json()
 }
 
 export async function getMcpStatus(signal?: AbortSignal): Promise<McpStatus> {

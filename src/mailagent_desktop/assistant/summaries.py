@@ -13,6 +13,7 @@ from mailagent_desktop.agent.context import (
     CLEAR_MIN_TOKENS,
     CLEAR_TRIGGER_TOKENS,
     MAX_INPUT_TOKENS,
+    _clear_payload,
     estimate_tokens,
     message_bytes,
     message_tokens,
@@ -447,7 +448,12 @@ async def _run_prewarm(sessions, access: HistoryScope, conversation_id: str,
             item_seqs: list[int] = []
             for row in rows:
                 try:
-                    messages.append(json.loads(row.payload_json))
+                    payload = json.loads(row.payload_json)
+                    if row.role == "tool" and row.is_cleared:
+                        short = _clear_payload(row.tool_name, payload.get("content"))
+                        if short is not None:
+                            payload["content"] = short
+                    messages.append(payload)
                     item_seqs.append(row.seq)
                 except (ValueError, TypeError):
                     continue
@@ -707,8 +713,6 @@ async def compact_context(sessions, access, follow, loaded, scope, client, run, 
                     continue
                 short = _clear_payload(row.tool_name, payload.get("content"))
                 if short is not None:
-                    payload["content"] = short
-                    row.payload_json = json.dumps(payload, ensure_ascii=False)
                     row.is_cleared = True
             state = await db.get(ChatContextState, follow.conversation_id)
             if state is not None:

@@ -9,7 +9,7 @@ from sqlalchemy import delete, select
 from mailagent_desktop.agent.context import message_bytes
 from mailagent_desktop.storage.database import utc_now
 
-from .models import ChatContextState, ChatConversation, ChatTurn, ModelSettings
+from .models import ChatContextItem, ChatContextState, ChatConversation, ChatTurn, ModelSettings
 from .settings import authorized_settings
 
 HISTORY_BYTES = 64 * 1024
@@ -171,10 +171,37 @@ async def conversation_page(sessions, key: str, before: int | None = None):
         turns = list(await db.scalars(query.order_by(ChatTurn.id.desc()).limit(11)))
         more = len(turns) > 10
         turns = turns[:10]
+        ordered_turns = list(reversed(turns))
+        turn_ids = [t.id for t in ordered_turns]
+        grouped_items: dict[int, list[tuple]] = {tid: [] for tid in turn_ids}
+        if turn_ids:
+            ctx_rows = await db.execute(
+                select(
+                    ChatContextItem.turn_id,
+                    ChatContextItem.role,
+                    ChatContextItem.tool_name,
+                    ChatContextItem.tool_call_id,
+                    ChatContextItem.payload_json,
+                )
+                .where(
+                    ChatContextItem.conversation_id == key,
+                    ChatContextItem.turn_id.in_(turn_ids),
+                )
+                .order_by(ChatContextItem.seq)
+            )
+            for tid, role, tool_name, tool_call_id, payload_json in ctx_rows:
+                if tid in grouped_items:
+                    grouped_items[tid].append((role, tool_name, tool_call_id, payload_json))
+        from .mcp_sources import extract_sources_from_items
         items = [
-            dict(id=t.id, question=t.question, answer=t.answer,
-                 history_bytes=turn_bytes(t.question, t.answer))
-            for t in reversed(turns)
+            dict(
+                id=t.id,
+                question=t.question,
+                answer=t.answer,
+                history_bytes=turn_bytes(t.question, t.answer),
+                sources=extract_sources_from_items(grouped_items[t.id]),
+            )
+            for t in ordered_turns
         ]
         ctx_state = await db.get(ChatContextState, key)
         has_summary = ctx_state is not None and ctx_state.anchor_json is not None

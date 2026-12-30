@@ -195,7 +195,7 @@ async def _run(agent: "Agent") -> Answer:
                 if idx < len(agent.seq_by_index) and agent.seq_by_index[idx] is not None:
                     agent.cleared_seqs.add(agent.seq_by_index[idx])
                 if idx in item_by_idx:
-                    item_by_idx[idx]["payload"] = replacement
+                    # 仅标记逻辑清理位，保留数据库里的原始 tool 返回以便历史回溯与来源图标渲染。
                     item_by_idx[idx]["is_cleared"] = True
         if agent.messages is not previous_messages and len(agent.messages) != len(previous_messages):
             # 兜底硬裁剪改变了消息长度，清空索引对齐以避免错误擦除新消息。

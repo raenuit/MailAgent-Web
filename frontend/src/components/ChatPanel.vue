@@ -3,6 +3,8 @@ import { nextTick, onBeforeUnmount, ref } from 'vue'
 import { ArrowUp, ChevronRight, LoaderCircle, Menu, Plug, Sparkles, Square, Wrench } from '@lucide/vue'
 import TokenUsage from './TokenUsage.vue'
 import PaperPlane from './PaperPlane.vue'
+import LinkedAnswer from './LinkedAnswer.vue'
+import EmailPreview from './EmailPreview.vue'
 import {
   ask,
   cancelChat,
@@ -14,6 +16,7 @@ import {
   type Conversation,
   type ConversationPage,
   type Coverage,
+  type EmailSource,
   type Follow,
   type McpStatus,
   type ModelRound,
@@ -48,6 +51,8 @@ const coverage = ref<Coverage>()
 const usage = ref<UsageReport>()
 const setup = ref(false)
 const notes = ref('')
+const currentSources = ref<EmailSource[]>([])
+const preview = ref<EmailSource>()
 const draftSaved = ref(false)
 
 const examples = [
@@ -105,6 +110,8 @@ function reset() {
   setup.value = false
   notes.value = ''
   draftSaved.value = false
+  currentSources.value = []
+  preview.value = undefined
   conversation.value = current.value = retry = undefined
   history.value = []
   asked.value = question.value = text.value = error.value = ''
@@ -122,6 +129,7 @@ async function restore(page: ConversationPage) {
   current.value = page.turns.at(-1)
   asked.value = current.value?.question ?? ''
   text.value = current.value?.answer ?? ''
+  currentSources.value = current.value?.sources ?? []
   emit('conversationChanged', page.conversation_id)
   await nextTick()
   latestQuestion.value?.scrollIntoView({ block: 'start' })
@@ -192,6 +200,7 @@ async function send() {
   longMemoryNote.value = ''
   asked.value = question.value.trim()
   question.value = text.value = error.value = notes.value = runId = ''
+  currentSources.value = []
   memoryNote.value = ''
   draftSaved.value = false
   progress.value = '正在检查模型配置…'
@@ -257,6 +266,7 @@ async function send() {
         case 'coverage': pendingCoverage = frame; break
         case 'done':
           draftSaved.value = !!frame.draft_saved
+          currentSources.value = frame.sources ?? []
           if (frame.turn_id) {
             if (ignoreMemory.value && frame.requests) longMemoryNote.value = '本轮未加载长期记忆'
             ignoreMemory.value = false
@@ -266,6 +276,7 @@ async function send() {
               question: asked.value,
               answer: frame.text,
               usage: usage.value,
+              sources: currentSources.value,
             }
             retry = undefined
             emit('conversationChanged', conversation.value?.conversation_id)
@@ -342,11 +353,11 @@ defineExpose({ reset, restore, removed, busy })
         </button>
         <article v-for="turn in history" :key="turn.id" class="prior">
           <p class="question">{{ turn.question }}</p>
-          <p class="answer">{{ turn.answer }}</p>
+          <LinkedAnswer :text="turn.answer" :sources="turn.sources" @open="preview = $event"/>
           <TokenUsage v-if="turn.usage" :usage="turn.usage"/>
         </article>
         <p ref="latestQuestion" class="question">{{ asked }}</p>
-        <p v-if="text" class="answer">{{ text }}</p>
+        <LinkedAnswer v-if="text" :text="text" :sources="currentSources" @open="preview = $event"/>
         <p v-if="draftSaved" class="draft-note">已通过 MCP 保存草稿（默认不会直接发送）。</p>
 
         <details v-if="activities.length" class="stats trace" open>
@@ -386,6 +397,7 @@ defineExpose({ reset, restore, removed, busy })
       </div>
       <small class="muted">默认仅开放只读与草稿工具（不发信、不删信、不改已读状态）。回答来源以主题、发件人和日期标识。</small>
     </form>
+    <EmailPreview v-if="preview" :source="preview" @close="preview = undefined"/>
   </section>
 </template>
 

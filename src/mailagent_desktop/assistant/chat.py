@@ -19,6 +19,7 @@ class ChatRun:
         self.tool_successes = 0
         self.draft_saved = False
         self.pending_activity = None
+        self.sources: list[dict] = []
         self.coverage = {}
         self.turn_id = None
         self.compression_calls = 0
