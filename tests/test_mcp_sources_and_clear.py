@@ -521,3 +521,69 @@ async def test_draft_attachment_upload_remove_and_cleanup(tmp_path: Path, monkey
         assert err_acl.status_code == 502 and "安全校验" in err_acl.detail
         err_pol = _draft_tool_error(ToolError("Local attachment path is outside the allowed source directories"))
         assert err_pol.status_code == 502 and "未放行" in err_pol.detail
+
+
+async def test_draft_attachment_resolves_null_email_id_by_message_id(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MAILAGENT_DATA_DIR", str(tmp_path))
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        async def handler(name, args):
+            if name == "update_draft":
+                return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps({
+                    "status": "succeeded",
+                    "mailbox": "Drafts",
+                    "email_id": None,
+                    "message_id": "<qq-new@qq.com>",
+                    "revision": None,
+                    "cleanup_status": "skipped_unverified",
+                    "reconciliation_needed": True,
+                }))])
+            if name == "list_emails_metadata":
+                assert args["mailbox"] == "Drafts"
+                return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps({
+                    "mailbox": "Drafts",
+                    "emails": [
+                        {"email_id": "72", "message_id": "<other@qq.com>"},
+                        {"email_id": "73", "message_id": "<qq-new@qq.com>"},
+                    ],
+                }))])
+            if name == "get_emails_content":
+                assert args["email_ids"] == ["73"]
+                assert args["include_attachment_details"] is True
+                return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps({
+                    "mailbox": "Drafts",
+                    "emails": [{
+                        "email_id": "73",
+                        "revision": "rev-73",
+                        "subject": "QQ草稿",
+                        "to": ["alice@test.com"],
+                        "cc": [],
+                        "bcc": [],
+                        "body": "hi",
+                        "attachments": ["讲稿.md"],
+                        "attachment_details": [{"attachment_id": "outer:1", "filename": "讲稿.md"}],
+                    }],
+                }, ensure_ascii=False))])
+            raise AssertionError(name)
+
+        live_bridge = make_fake_bridge(("update_draft", "list_emails_metadata", "get_emails_content"), handler=handler)
+
+        async def _fake_get_bridge(_cfg=None):
+            return live_bridge
+
+        app.state.mcp_pool.get_bridge = _fake_get_bridge
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=ORIGIN,
+            headers={"Origin": ORIGIN, "X-MailAgent": "desktop"},
+        ) as client:
+            resp = await client.post(
+                "/api/assistant/mcp-draft/attachments",
+                data={"account_name": "qq", "email_id": "67", "expected_revision": "rev-67"},
+                files={"file": ("讲稿.md", b"# notes", "text/markdown")},
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["email_id"] == "73"
+            assert data["revision"] == "rev-73"
+            assert data["attachments"] == [{"id": "outer:1", "name": "讲稿.md", "size": None}]

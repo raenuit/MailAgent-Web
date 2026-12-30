@@ -251,7 +251,13 @@ def _draft_tool_error(exc: ToolError) -> HTTPException:
     return HTTPException(502, msg)
 
 
-def _new_draft_id_from_update(raw_content: str) -> str:
+async def _resolve_updated_draft_id(
+    pool: MCPBridgePool,
+    account_name: str,
+    raw_content: str,
+    *,
+    fallback_mailbox: str = "Drafts",
+) -> str:
     try:
         data = json.loads(raw_content)
     except ValueError:
@@ -259,9 +265,41 @@ def _new_draft_id_from_update(raw_content: str) -> str:
     if not isinstance(data, dict) or data.get("status") != "succeeded":
         raise HTTPException(502, "更新草稿状态未确认，请点击「刷新草稿」核实邮箱最新状态。")
     new_id = data.get("email_id")
-    if not isinstance(new_id, str) or not new_id.strip():
-        raise HTTPException(502, "更新草稿未返回新的 email_id，请点击「刷新草稿」核实。")
-    return new_id.strip()
+    if isinstance(new_id, str) and new_id.strip():
+        return new_id.strip()
+
+    # QQ 邮箱等不支持 IMAP APPENDUID 的服务器会在成功写入后返回 email_id=None，需按 message_id 回查新 UID。
+    message_id = data.get("message_id")
+    mailbox = str(data.get("mailbox") or fallback_mailbox).strip() or fallback_mailbox
+    if isinstance(message_id, str) and message_id.strip():
+        target_mid = message_id.strip()
+        bridge = await pool.get_bridge()
+        for attempt in range(2):
+            try:
+                listed = await bridge.call_tool("list_emails_metadata", json.dumps({
+                    "account_name": account_name,
+                    "mailbox": mailbox,
+                    "page": 1,
+                    "page_size": 50,
+                }, ensure_ascii=False))
+                parsed = json.loads(listed.content)
+                emails = parsed.get("emails") if isinstance(parsed, dict) else None
+                if isinstance(emails, list):
+                    for entry in emails:
+                        if (
+                            isinstance(entry, dict)
+                            and str(entry.get("message_id") or "").strip() == target_mid
+                            and entry.get("email_id") is not None
+                        ):
+                            resolved = str(entry["email_id"]).strip()
+                            if resolved:
+                                return resolved
+            except Exception:
+                pass
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+
+    raise HTTPException(502, "草稿已写入邮箱，但未能按 message_id 定位新草稿，请稍后刷新核实。")
 
 
 async def _load_draft_detail(pool: MCPBridgePool, account_name: str, email_id: str) -> dict:
@@ -374,7 +412,7 @@ async def upload_mcp_draft_attachment(request: Request):
                 raise _draft_tool_error(exc) from None
             except Exception:
                 raise HTTPException(502, "添加附件失败，请检查网络或外部邮箱服务状态后重试。") from None
-        new_email_id = _new_draft_id_from_update(result.content)
+        new_email_id = await _resolve_updated_draft_id(pool, payload.account_name, result.content)
     finally:
         await upload.close()
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -405,7 +443,7 @@ async def remove_mcp_draft_attachment(request: Request):
             raise _draft_tool_error(exc) from None
         except Exception:
             raise HTTPException(502, "移除附件失败，请检查网络或外部邮箱服务状态后重试。") from None
-    new_email_id = _new_draft_id_from_update(result.content)
+    new_email_id = await _resolve_updated_draft_id(pool, payload.account_name, result.content)
     return await _load_draft_detail(pool, payload.account_name, new_email_id)
 
 
