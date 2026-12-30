@@ -157,7 +157,7 @@ onBeforeUnmount(() => {
 
       <section class="intro">
         <p class="muted">
-          本机服务运行时，每天到点会自动新建一条「每日简报 · 日期」会话，调用大模型汇总当天新邮件（会消耗少量 API 费用）；
+          本机服务运行时，每天到点会自动新建一条「每日简报 · 日期」会话，调用大模型汇总近 24 小时新邮件（定时固定取昨天至今天的设定时刻，会消耗少量 API 费用）；
           结果自动保留可点击的小信封图标，点开就能查看原信。
         </p>
       </section>
@@ -251,8 +251,8 @@ h2 { font-weight: 650; font-size: 20px; }
 .intro { padding: 10px 12px; background: #f2f7f4; border-radius: 10px; margin-top: 14px; font-size: 12px; line-height: 1.6; }
 .form { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
 fieldset { display: flex; flex-direction: column; gap: 12px; border: 0; padding: 0; margin: 0; }
-.toggle-row { display: flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; }
-.chk-row { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--muted); cursor: pointer; }
+.toggle-row { display: flex; flex-direction: row; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; }
+.chk-row { display: flex; flex-direction: row; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--muted); cursor: pointer; }
 .chk-row input { margin-top: 2px; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: end; }
 @media (max-width: 520px) { .pair { grid-template-columns: 1fr; } }
