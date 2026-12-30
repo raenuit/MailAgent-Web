@@ -194,10 +194,10 @@ onBeforeUnmount(() => {
 
           <label>
             <span class="flex items-center justify-between">
-              <span>简报指令（支持 <code>{date}</code> 自动替换为今日日期）</span>
+              <span>简报指令（支持 <code>{start}</code>、<code>{end}</code>、<code>{since_date}</code>）</span>
               <button type="button" class="link-btn" @click="restoreDefaultPrompt">恢复默认</button>
             </span>
-            <textarea v-model="prompt" rows="3" required maxlength="1000"></textarea>
+            <textarea v-model="prompt" rows="4" required maxlength="1000"></textarea>
           </label>
         </fieldset>
 

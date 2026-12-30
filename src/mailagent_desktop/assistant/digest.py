@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import logging
 import re
 import time
@@ -22,10 +22,16 @@ from .settings import authorized_settings
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DIGEST_PROMPT = (
+OLD_DEFAULT_DIGEST_PROMPT = (
     "请检查所有可用邮箱账户的收件箱，统计今天（本地日期 {date}）收到几封新邮件，"
     "逐封列出主题、发件人和时间，并用简洁中文总结重点或待办事项；"
     "如果今天没有新邮件，直接简洁说明即可。"
+)
+DEFAULT_DIGEST_PROMPT = (
+    "请检查所有可用邮箱账户的收件箱，统计本地时间 {start} 至 {end} 之间收到的新邮件"
+    "（检索时可用 since={since_date} 初筛，再把邮件日期换算到本地时间精确筛选在 {start} 至 {end} 内）："
+    "共几封，逐封列出主题、发件人和本地接收时间，并用简洁中文总结重点或待办事项；"
+    "如果该时间段内没有新邮件，直接简洁说明即可。"
 )
 _TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 CHECK_INTERVAL_SECONDS = 20.0
@@ -74,11 +80,40 @@ def is_due(row: DigestSettings, now_local: datetime) -> bool:
     return (now_local - scheduled).total_seconds() < STRICT_WINDOW_SECONDS
 
 
-def format_digest_question(prompt: str, today_str: str) -> str:
+def compute_digest_window(now_local: datetime, time_hhmm: str, *, manual: bool = False) -> tuple[datetime, datetime]:
+    """定时任务固定取 [昨天 HH:MM, 今天 HH:MM]（无漏无重）；手动立即运行取最近 24 小时。"""
+    if manual:
+        end_dt = now_local.replace(second=0, microsecond=0)
+    else:
+        hh, mm = parse_hhmm(time_hhmm)
+        end_dt = now_local.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    return end_dt - timedelta(days=1), end_dt
+
+
+def format_digest_question(
+    prompt: str,
+    today_str: str,
+    *,
+    start_dt: datetime | None = None,
+    end_dt: datetime | None = None,
+) -> str:
     text = prompt.strip() or DEFAULT_DIGEST_PROMPT
-    if "{date}" in text:
-        return text.replace("{date}", today_str)
-    return f"今天本地日期是 {today_str}。\n{text}"
+    if start_dt is None or end_dt is None:
+        end_dt = datetime.fromisoformat(today_str).replace(hour=9, minute=0)
+        start_dt = end_dt - timedelta(days=1)
+    start_str = start_dt.strftime("%Y-%m-%d %H:%M")
+    end_str = end_dt.strftime("%Y-%m-%d %H:%M")
+    since_date = (start_dt.date() - timedelta(days=1)).isoformat()
+    has_placeholder = any(tok in text for tok in ("{start}", "{end}", "{since_date}", "{date}"))
+    formatted = (
+        text.replace("{start}", start_str)
+        .replace("{end}", end_str)
+        .replace("{since_date}", since_date)
+        .replace("{date}", today_str)
+    )
+    if has_placeholder:
+        return formatted
+    return f"统计本地时间区间：{start_str} 至 {end_str}（检索初筛可用 since={since_date}）。\n{formatted}"
 
 
 def _serialize(row: DigestSettings, *, running: bool) -> dict:
@@ -111,6 +146,10 @@ async def _ensure_row(db) -> DigestSettings:
             updated_at=utc_now(),
         )
         db.add(row)
+        await db.flush()
+    elif row.prompt == OLD_DEFAULT_DIGEST_PROMPT:
+        row.prompt = DEFAULT_DIGEST_PROMPT
+        row.updated_at = utc_now()
         await db.flush()
     return row
 
@@ -227,6 +266,7 @@ class DigestScheduler:
             async with sessions.begin() as db:
                 row = await _ensure_row(db)
                 prompt = row.prompt
+                time_hhmm = row.time_hhmm
                 row.last_status = "running"
                 row.last_error = None
                 row.updated_at = utc_now()
@@ -238,7 +278,8 @@ class DigestScheduler:
                     raise PermissionError("请先在 AI 模型设置中完成配置。")
                 scope = HistoryScope(revision)
                 conv_id = await create_conversation(sessions, scope)
-                question = format_digest_question(prompt, today_str)
+                start_dt, end_dt = compute_digest_window(now_local, time_hhmm, manual=manual)
+                question = format_digest_question(prompt, today_str, start_dt=start_dt, end_dt=end_dt)
                 follow = FollowUp(
                     conversation_id=conv_id,
                     expected_last_turn_id=None,

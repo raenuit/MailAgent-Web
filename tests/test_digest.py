@@ -33,6 +33,21 @@ def test_is_due_schedule_and_catchup_rules():
     assert digest.is_due(row, datetime(2026, 12, 30, 9, 1))
     assert not digest.is_due(row, datetime(2026, 12, 30, 9, 5))
 
+    # 定时窗口固定为昨天 HH:MM ~ 今天 HH:MM；手动立即运行取最近 24 小时
+    s_auto, e_auto = digest.compute_digest_window(datetime(2026, 12, 30, 14, 36), "09:00", manual=False)
+    assert (s_auto.strftime("%Y-%m-%d %H:%M"), e_auto.strftime("%Y-%m-%d %H:%M")) == (
+        "2026-12-29 09:00",
+        "2026-12-30 09:00",
+    )
+    s_man, e_man = digest.compute_digest_window(datetime(2026, 12, 30, 14, 36), "09:00", manual=True)
+    assert (s_man.strftime("%Y-%m-%d %H:%M"), e_man.strftime("%Y-%m-%d %H:%M")) == (
+        "2026-12-29 14:36",
+        "2026-12-30 14:36",
+    )
+    q = digest.format_digest_question(digest.DEFAULT_DIGEST_PROMPT, "2026-12-30", start_dt=s_auto, end_dt=e_auto)
+    assert "2026-12-29 09:00 至 2026-12-30 09:00" in q
+    assert "since=2026-12-28" in q
+
 
 async def test_digest_api_scheduler_and_cleanup(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("MAILAGENT_DATA_DIR", str(tmp_path))
