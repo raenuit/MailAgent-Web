@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { LoaderCircle, Mail, Paperclip, X } from '@lucide/vue'
-import { fetchEmailDetail, type EmailDetail, type EmailSource } from '../api/chat'
+import { LoaderCircle, Mail, Paperclip, Trash2, X } from '@lucide/vue'
+import { deleteEmail, fetchEmailDetail, type EmailDetail, type EmailSource } from '../api/chat'
 
 const props = defineProps<{ source: EmailSource }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: [], deleted: [source: EmailSource] }>()
 
 const dialog = ref<HTMLDialogElement>()
 const loading = ref(true)
 const error = ref('')
 const detail = ref<EmailDetail | null>(null)
+const confirmingDelete = ref(false)
+const deleting = ref(false)
+const deleted = ref(false)
 let controller: AbortController | undefined
 
 function formatSize(size?: number | null): string {
@@ -32,6 +35,22 @@ onMounted(async () => {
     loading.value = false
   }
 })
+
+async function confirmDelete() {
+  if (!detail.value || deleting.value || deleted.value) return
+  deleting.value = true
+  error.value = ''
+  try {
+    await deleteEmail(detail.value.account_name, detail.value.email_id, detail.value.mailbox)
+    deleted.value = true
+    confirmingDelete.value = false
+    emit('deleted', props.source)
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '删除邮件失败'
+  } finally {
+    deleting.value = false
+  }
+}
 
 onBeforeUnmount(() => {
   controller?.abort()
@@ -72,6 +91,25 @@ onBeforeUnmount(() => {
         </div>
 
         <article class="body">{{ detail.body || '（此邮件正文为空）' }}</article>
+
+        <footer class="del-bar">
+          <span v-if="deleted" class="del-done">已从邮箱中永久删除。</span>
+          <template v-else-if="!confirmingDelete">
+            <span class="sub">仅在你确认后直调 <code>delete_emails</code>，AI 无删信权限。</span>
+            <button type="button" class="del-btn" @click="confirmingDelete = true">
+              <Trash2 :size="13"/> 永久删除此邮件
+            </button>
+          </template>
+          <template v-else>
+            <span class="del-warn">确认永久删除（不经过回收站，不可恢复）？</span>
+            <div class="del-actions">
+              <button type="button" class="ghost" :disabled="deleting" @click="confirmingDelete = false">取消</button>
+              <button type="button" class="del-confirm" :disabled="deleting" @click="confirmDelete">
+                {{ deleting ? '删除中…' : '确认永久删除' }}
+              </button>
+            </div>
+          </template>
+        </footer>
       </template>
     </div>
   </dialog>
@@ -99,5 +137,16 @@ dd { min-width: 0; overflow-wrap: anywhere; }
 .atts ul { list-style: disc; padding-left: 18px; color: var(--muted); }
 .size { font-size: 12px; }
 .body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75; font-size: 14px;
-  padding-top: 6px; max-height: 55dvh; overflow: auto; }
+  padding-top: 6px; max-height: 50dvh; overflow: auto; }
+.del-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.del-btn { display: inline-flex; align-items: center; gap: 5px; padding: 6px 11px; border-radius: 8px;
+  border: 1px solid #e6c6c1; color: #a23b2b; background: white; font-size: 12px; }
+.del-btn:hover { background: #fdf3f1; }
+.del-warn { font-size: 12px; color: #a23b2b; font-weight: 600; }
+.del-actions { display: flex; gap: 6px; }
+.ghost { padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; background: white; }
+.del-confirm { padding: 5px 11px; border-radius: 8px; font-size: 12px; background: #a23b2b; color: white; }
+.del-done { font-size: 13px; color: #a23b2b; font-weight: 600; }
+code { font-size: 11px; background: #e6efea; padding: 1px 4px; border-radius: 4px; }
 </style>

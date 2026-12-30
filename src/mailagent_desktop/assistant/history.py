@@ -192,7 +192,7 @@ async def conversation_page(sessions, key: str, before: int | None = None):
             for tid, role, tool_name, tool_call_id, payload_json in ctx_rows:
                 if tid in grouped_items:
                     grouped_items[tid].append((role, tool_name, tool_call_id, payload_json))
-        from .mcp_sources import extract_sources_from_items
+        from .mcp_sources import extract_drafts_from_items, extract_sources_from_items
         items = [
             dict(
                 id=t.id,
@@ -200,6 +200,7 @@ async def conversation_page(sessions, key: str, before: int | None = None):
                 answer=t.answer,
                 history_bytes=turn_bytes(t.question, t.answer),
                 sources=extract_sources_from_items(grouped_items[t.id]),
+                drafts=extract_drafts_from_items(grouped_items[t.id]),
             )
             for t in ordered_turns
         ]

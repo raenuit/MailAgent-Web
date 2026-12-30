@@ -5,6 +5,7 @@ import TokenUsage from './TokenUsage.vue'
 import PaperPlane from './PaperPlane.vue'
 import LinkedAnswer from './LinkedAnswer.vue'
 import EmailPreview from './EmailPreview.vue'
+import DraftCard from './DraftCard.vue'
 import {
   ask,
   cancelChat,
@@ -16,6 +17,7 @@ import {
   type Conversation,
   type ConversationPage,
   type Coverage,
+  type DraftRef,
   type EmailSource,
   type Follow,
   type McpStatus,
@@ -52,6 +54,7 @@ const usage = ref<UsageReport>()
 const setup = ref(false)
 const notes = ref('')
 const currentSources = ref<EmailSource[]>([])
+const currentDrafts = ref<DraftRef[]>([])
 const preview = ref<EmailSource>()
 const draftSaved = ref(false)
 
@@ -111,6 +114,7 @@ function reset() {
   notes.value = ''
   draftSaved.value = false
   currentSources.value = []
+  currentDrafts.value = []
   preview.value = undefined
   conversation.value = current.value = retry = undefined
   history.value = []
@@ -130,6 +134,7 @@ async function restore(page: ConversationPage) {
   asked.value = current.value?.question ?? ''
   text.value = current.value?.answer ?? ''
   currentSources.value = current.value?.sources ?? []
+  currentDrafts.value = current.value?.drafts ?? []
   emit('conversationChanged', page.conversation_id)
   await nextTick()
   latestQuestion.value?.scrollIntoView({ block: 'start' })
@@ -201,6 +206,7 @@ async function send() {
   asked.value = question.value.trim()
   question.value = text.value = error.value = notes.value = runId = ''
   currentSources.value = []
+  currentDrafts.value = []
   memoryNote.value = ''
   draftSaved.value = false
   progress.value = '正在检查模型配置…'
@@ -267,6 +273,7 @@ async function send() {
         case 'done':
           draftSaved.value = !!frame.draft_saved
           currentSources.value = frame.sources ?? []
+          currentDrafts.value = frame.drafts ?? []
           if (frame.turn_id) {
             if (ignoreMemory.value && frame.requests) longMemoryNote.value = '本轮未加载长期记忆'
             ignoreMemory.value = false
@@ -277,6 +284,7 @@ async function send() {
               answer: frame.text,
               usage: usage.value,
               sources: currentSources.value,
+              drafts: currentDrafts.value,
             }
             retry = undefined
             emit('conversationChanged', conversation.value?.conversation_id)
@@ -354,10 +362,12 @@ defineExpose({ reset, restore, removed, busy })
         <article v-for="turn in history" :key="turn.id" class="prior">
           <p class="question">{{ turn.question }}</p>
           <LinkedAnswer :text="turn.answer" :sources="turn.sources" @open="preview = $event"/>
+          <DraftCard v-for="draft in turn.drafts || []" :key="draft.account_name + ':' + draft.email_id" :draft="draft"/>
           <TokenUsage v-if="turn.usage" :usage="turn.usage"/>
         </article>
         <p ref="latestQuestion" class="question">{{ asked }}</p>
         <LinkedAnswer v-if="text" :text="text" :sources="currentSources" @open="preview = $event"/>
+        <DraftCard v-for="draft in currentDrafts" :key="draft.account_name + ':' + draft.email_id" :draft="draft"/>
         <p v-if="draftSaved" class="draft-note">已通过 MCP 保存草稿（默认不会直接发送）。</p>
 
         <details v-if="activities.length" class="stats trace" open>

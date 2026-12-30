@@ -121,6 +121,157 @@ async def preview_mcp_email(request: Request):
     }
 
 
+def _action_lock(request: Request) -> asyncio.Lock:
+    lock = getattr(request.app.state, "mcp_action_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        request.app.state.mcp_action_lock = lock
+    return lock
+
+
+class DraftPreviewInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+    account_name: str = Field(min_length=1, max_length=64)
+    email_id: str = Field(min_length=1, max_length=128)
+
+
+class DraftSendInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+    account_name: str = Field(min_length=1, max_length=64)
+    email_id: str = Field(min_length=1, max_length=128)
+    expected_revision: str = Field(min_length=1, max_length=256)
+
+
+class EmailDeleteInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+    account_name: str = Field(min_length=1, max_length=64)
+    email_id: str = Field(min_length=1, max_length=128)
+    mailbox: str = Field(default="INBOX", min_length=1, max_length=255)
+
+
+@router.post("/mcp-draft/preview")
+async def preview_mcp_draft(request: Request):
+    try:
+        payload = DraftPreviewInput.model_validate_json(await request.body())
+    except ValueError:
+        raise HTTPException(422, "无效的草稿定位参数。") from None
+    pool: MCPBridgePool | None = getattr(request.app.state, "mcp_pool", None)
+    if pool is None:
+        raise HTTPException(503, "MCP 服务尚未初始化。")
+    args = {
+        "account_name": payload.account_name,
+        "email_ids": [payload.email_id],
+        "mailbox_role": "drafts",
+        "mark_as_read": False,
+    }
+    try:
+        bridge = await pool.get_bridge()
+        result = await bridge.call_tool("get_emails_content", json.dumps(args, ensure_ascii=False))
+    except ToolError as exc:
+        raise HTTPException(502, str(exc)) from None
+    except Exception:
+        raise HTTPException(502, "无法连接外部邮箱服务读取草稿，请确认 mcp-email-server 正常运行。") from None
+    try:
+        parsed = json.loads(result.content)
+    except ValueError:
+        raise HTTPException(502, "草稿返回格式无法解析。") from None
+    emails = parsed.get("emails") if isinstance(parsed, dict) else None
+    if not isinstance(emails, list) or not emails or not isinstance(emails[0], dict):
+        raise HTTPException(404, "未找到该草稿，可能已发送或在邮箱中被删除。")
+    item = emails[0]
+    revision = item.get("revision")
+    if not isinstance(revision, str) or not revision.strip():
+        raise HTTPException(502, "草稿未返回版本标识 revision，无法安全发送。")
+    raw_atts = item.get("attachments")
+    attachments = []
+    if isinstance(raw_atts, list):
+        for att in raw_atts:
+            if isinstance(att, dict):
+                attachments.append({
+                    "name": str(att.get("filename") or att.get("name") or "未命名附件"),
+                    "size": att.get("size"),
+                })
+            elif isinstance(att, str) and att.strip():
+                attachments.append({"name": att.strip(), "size": None})
+    return {
+        "account_name": payload.account_name,
+        "mailbox": str(parsed.get("mailbox") or "Drafts"),
+        "email_id": str(item.get("email_id") or payload.email_id),
+        "revision": revision.strip(),
+        "subject": str(item.get("subject") or "（无主题）"),
+        "to": item.get("to") if isinstance(item.get("to"), list) else [],
+        "cc": item.get("cc") if isinstance(item.get("cc"), list) else [],
+        "bcc": item.get("bcc") if isinstance(item.get("bcc"), list) else [],
+        "body": str(item.get("body") or item.get("text") or ""),
+        "attachments": attachments,
+    }
+
+
+@router.post("/mcp-draft/send")
+async def send_mcp_draft(request: Request):
+    """人工二次确认后的唯一发信通道（乐观锁 send_draft，大模型无法调用）。"""
+    try:
+        payload = DraftSendInput.model_validate_json(await request.body())
+    except ValueError:
+        raise HTTPException(422, "无效的草稿发送参数。") from None
+    pool: MCPBridgePool | None = getattr(request.app.state, "mcp_pool", None)
+    if pool is None:
+        raise HTTPException(503, "MCP 服务尚未初始化。")
+    async with _action_lock(request):
+        try:
+            bridge = await pool.get_bridge()
+            result = await bridge.call_privileged("send_draft", {
+                "account_name": payload.account_name,
+                "email_id": payload.email_id,
+                "expected_revision": payload.expected_revision,
+            })
+        except ToolError as exc:
+            msg = str(exc)
+            lower = msg.lower()
+            if "conflict" in lower or "revision" in lower or "版本冲突" in msg:
+                raise HTTPException(409, "草稿已被修改，请点击「刷新草稿」核对最新内容后再发送。") from None
+            raise HTTPException(502, msg) from None
+        except Exception:
+            raise HTTPException(502, "发送草稿失败，请检查网络及邮箱 SMTP 设置后重试。") from None
+    try:
+        data = json.loads(result.content)
+        if not isinstance(data, dict):
+            data = {"message": result.content}
+    except ValueError:
+        data = {"message": result.content}
+    if data.get("status") == "failed":
+        raise HTTPException(502, str(data.get("detail") or "邮箱服务拒绝发送该草稿。"))
+    return {"sent": True, "account_name": payload.account_name, "email_id": payload.email_id, "result": data}
+
+
+@router.post("/mcp-email/delete")
+async def delete_mcp_email(request: Request):
+    """人工二次确认后的单封邮件永久删除通道（UID EXPUNGE，大模型无法调用）。"""
+    try:
+        payload = EmailDeleteInput.model_validate_json(await request.body())
+    except ValueError:
+        raise HTTPException(422, "无效的删除参数。") from None
+    pool: MCPBridgePool | None = getattr(request.app.state, "mcp_pool", None)
+    if pool is None:
+        raise HTTPException(503, "MCP 服务尚未初始化。")
+    async with _action_lock(request):
+        try:
+            bridge = await pool.get_bridge()
+            result = await bridge.call_privileged("delete_emails", {
+                "account_name": payload.account_name,
+                "email_ids": [payload.email_id],
+                "mailbox": payload.mailbox,
+            })
+        except ToolError as exc:
+            raise HTTPException(502, str(exc)) from None
+        except Exception:
+            raise HTTPException(502, "删除邮件失败，请检查网络或邮箱权限后重试。") from None
+    text = (result.content or "").strip()
+    if "successfully deleted" not in text.lower():
+        raise HTTPException(502, f"删除未完全确认，请先刷新邮箱核实：{text[:200]}")
+    return {"deleted": True, "account_name": payload.account_name, "email_id": payload.email_id, "mailbox": payload.mailbox}
+
+
 @router.get("/mcp-accounts")
 async def get_mcp_accounts():
     try:
@@ -336,6 +487,7 @@ async def _answer(sessions, data: Question, run: ChatRun, skills: SkillRegistry,
             tools=answer.tool_calls,
             draft_saved=run.draft_saved,
             sources=run.sources,
+            drafts=run.drafts,
             **extra,
         )
     except HistoryConflict as exc:

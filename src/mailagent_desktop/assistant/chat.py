@@ -20,6 +20,7 @@ class ChatRun:
         self.draft_saved = False
         self.pending_activity = None
         self.sources: list[dict] = []
+        self.drafts: list[dict] = []
         self.coverage = {}
         self.turn_id = None
         self.compression_calls = 0

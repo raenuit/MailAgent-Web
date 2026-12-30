@@ -48,8 +48,32 @@ export type EmailDetail = {
   attachments: { name: string, size?: number | null }[]
 }
 
+export type DraftRef = {
+  account_name: string
+  mailbox?: string | null
+  email_id: string
+  revision: string
+  subject: string
+  to: string[]
+  cc: string[]
+}
+
+export type DraftDetail = {
+  account_name: string
+  mailbox: string
+  email_id: string
+  revision: string
+  subject: string
+  to: string[]
+  cc: string[]
+  bcc: string[]
+  body: string
+  attachments: { name: string, size?: number | null }[]
+}
+
 export type Turn = {
-  usage?: UsageReport, id: number, history_bytes: number, question: string, answer: string, sources?: EmailSource[]
+  usage?: UsageReport, id: number, history_bytes: number, question: string, answer: string,
+  sources?: EmailSource[], drafts?: DraftRef[]
 }
 export type ConversationRow = { conversation_id: string, title: string, updated_at: string }
 export type ConversationPage = Conversation & {
@@ -79,7 +103,7 @@ type Frame =
   | { event: 'progress', step: string, turn: number }
   | { event: 'delta', text: string }
   | ({ event: 'coverage' } & Coverage)
-  | { event: 'done', text: string, requests: number, tools: number, draft_saved?: boolean, sources?: EmailSource[], turn_id?: number, history_budget?: number, history_bytes?: number }
+  | { event: 'done', text: string, requests: number, tools: number, draft_saved?: boolean, sources?: EmailSource[], drafts?: DraftRef[], turn_id?: number, history_budget?: number, history_bytes?: number }
   | { event: 'error', message: string, code: string }
 
 const endpoint = '/api/assistant/chat'
@@ -91,29 +115,56 @@ export function cancelChat(run_id: string) {
     keepalive: true }).catch(() => {})
 }
 
-export async function fetchEmailDetail(source: EmailSource, signal?: AbortSignal): Promise<EmailDetail> {
-  const response = await fetch('/api/assistant/mcp-email', {
+async function postJson<T>(url: string, body: unknown, fallbackError: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(url, {
     method: 'POST',
     signal,
     headers: { 'Content-Type': 'application/json', 'X-MailAgent': 'desktop' },
-    body: JSON.stringify({
-      account_name: source.account_name,
-      email_id: source.email_id,
-      mailbox: source.mailbox ?? null,
-      mailbox_role: source.mailbox_role ?? null,
-    }),
+    body: JSON.stringify(body),
   })
   if (!response.ok) {
-    let detail = '读取邮件正文失败，请稍后重试'
+    let detail = fallbackError
     try {
-      const body = await response.json()
-      if (typeof body?.detail === 'string') detail = body.detail
+      const data = await response.json()
+      if (typeof data?.detail === 'string') detail = data.detail
     } catch {
       // ignore non-JSON
     }
     throw new ChatServiceError(detail)
   }
   return response.json()
+}
+
+export async function fetchEmailDetail(source: EmailSource, signal?: AbortSignal): Promise<EmailDetail> {
+  return postJson<EmailDetail>('/api/assistant/mcp-email', {
+    account_name: source.account_name,
+    email_id: source.email_id,
+    mailbox: source.mailbox ?? null,
+    mailbox_role: source.mailbox_role ?? null,
+  }, '读取邮件正文失败，请稍后重试', signal)
+}
+
+export async function previewDraft(draft: Pick<DraftRef, 'account_name' | 'email_id'>, signal?: AbortSignal): Promise<DraftDetail> {
+  return postJson<DraftDetail>('/api/assistant/mcp-draft/preview', {
+    account_name: draft.account_name,
+    email_id: draft.email_id,
+  }, '读取最新草稿失败，请稍后重试', signal)
+}
+
+export async function sendDraft(account_name: string, email_id: string, expected_revision: string): Promise<{ sent: boolean }> {
+  return postJson<{ sent: boolean }>('/api/assistant/mcp-draft/send', {
+    account_name,
+    email_id,
+    expected_revision,
+  }, '发送草稿失败，请稍后重试')
+}
+
+export async function deleteEmail(account_name: string, email_id: string, mailbox: string): Promise<{ deleted: boolean }> {
+  return postJson<{ deleted: boolean }>('/api/assistant/mcp-email/delete', {
+    account_name,
+    email_id,
+    mailbox,
+  }, '删除邮件失败，请稍后重试')
 }
 
 export async function getMcpStatus(signal?: AbortSignal): Promise<McpStatus> {

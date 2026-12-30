@@ -151,6 +151,11 @@ ALWAYS_BLOCKED_TOOLS = frozenset({
     "create_mailbox",
     "save_to_mailbox",
 })
+# 仅允许人类在网页二次确认弹窗点击后由后端专用接口直调，绝不暴露给大模型。
+HUMAN_PRIVILEGED_TOOLS = frozenset({
+    "send_draft",
+    "delete_emails",
+})
 
 
 def mcp_progressive_enabled() -> bool:
@@ -458,6 +463,20 @@ class MCPToolBridge:
         if name in SEND_TOOLS:
             details["mail_sent"] = True
         return ToolResult(text, details)
+
+    async def call_privileged(self, name: str, args: dict[str, Any]) -> ToolResult:
+        """仅供人工二次确认后的后端专用接口直调；大模型通道无法触及此方法。"""
+        if name not in HUMAN_PRIVILEGED_TOOLS:
+            raise ToolError(f"工具 {name} 不在人工特权白名单内")
+        if not isinstance(args, dict):
+            raise ToolError(f"工具 {name} 参数必须是 JSON 对象")
+        result = await self.session.call_tool(name, args)
+        if not isinstance(result, types.CallToolResult):
+            raise ToolError(f"MCP 工具 {name} 返回了非标准响应")
+        text = extract_result_text(result)
+        if result.is_error:
+            raise ToolError(f"MCP 工具 {name} 执行失败：{text[:400]}")
+        return ToolResult(text, {"mcp_server": self.server_name, "mcp_tool": name, "human_confirmed": True})
 
 
 @asynccontextmanager

@@ -7,10 +7,11 @@ from mcp import types
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from mailagent_desktop.agent.tools import ToolError
 from mailagent_desktop.assistant.context_manager import ContextManager
 from mailagent_desktop.assistant.history import HistoryScope, conversation_page, save_turn
-from mailagent_desktop.assistant.mcp_client import CALL_TOOL_NAME
-from mailagent_desktop.assistant.mcp_sources import extract_sources_from_items
+from mailagent_desktop.assistant.mcp_client import CALL_TOOL_NAME, HUMAN_PRIVILEGED_TOOLS, allowed_tool_names
+from mailagent_desktop.assistant.mcp_sources import extract_drafts_from_items, extract_sources_from_items
 from mailagent_desktop.assistant.models import ChatContextItem, ChatContextState, ChatConversation, ModelSettings
 from mailagent_desktop.storage.database import create_engine, init_database
 from mailagent_desktop.web.app import create_app
@@ -226,3 +227,134 @@ async def test_mcp_email_preview_endpoint(tmp_path: Path, monkeypatch):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as bare:
             denied = await bare.post("/api/assistant/mcp-email", json={"account_name": "qq", "email_id": "9"})
             assert denied.status_code == 403
+
+
+def test_extract_drafts_keeps_latest_revision_and_ignores_failed():
+    rows = [
+        ("assistant", None, None, json.dumps({
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "d1", "function": {"name": CALL_TOOL_NAME, "arguments": json.dumps({
+                    "name": "save_draft",
+                    "arguments": {"account_name": "qq", "subject": "初稿", "to": ["hr@test.com"]},
+                })}},
+                {"id": "d2", "function": {"name": CALL_TOOL_NAME, "arguments": json.dumps({
+                    "name": "update_draft",
+                    "arguments": {"account_name": "qq", "email_id": "77", "expected_revision": "rev1", "subject": "终稿"},
+                })}},
+                {"id": "d3", "function": {"name": CALL_TOOL_NAME, "arguments": json.dumps({
+                    "name": "save_draft",
+                    "arguments": {"account_name": "qq", "subject": "失败草稿"},
+                })}},
+            ],
+        })),
+        ("tool", CALL_TOOL_NAME, "d1", json.dumps({
+            "role": "tool", "tool_call_id": "d1",
+            "content": json.dumps({"status": "saved", "mailbox": "Drafts", "email_id": "77", "revision": "rev1", "subject": "初稿", "to": ["hr@test.com"]}),
+        })),
+        ("tool", CALL_TOOL_NAME, "d2", json.dumps({
+            "role": "tool", "tool_call_id": "d2",
+            "content": json.dumps({"status": "saved", "mailbox": "Drafts", "email_id": "77", "revision": "rev2", "subject": "终稿", "to": ["hr@test.com"]}),
+        })),
+        ("tool", CALL_TOOL_NAME, "d3", json.dumps({
+            "role": "tool", "tool_call_id": "d3",
+            "content": json.dumps({"status": "failed", "email_id": "88", "revision": "rev0"}),
+        })),
+    ]
+    drafts = extract_drafts_from_items(rows)
+    assert len(drafts) == 1
+    assert drafts[0]["email_id"] == "77"
+    assert drafts[0]["revision"] == "rev2"
+    assert drafts[0]["subject"] == "终稿"
+
+
+async def test_privileged_channel_separation_and_hitl_send_delete_endpoints(tmp_path: Path, monkeypatch):
+    # 默认 AI 白名单绝不包含 send_draft 或 delete_emails
+    assert not (allowed_tool_names() & HUMAN_PRIVILEGED_TOOLS)
+    bridge = make_fake_bridge(("get_emails_content", "save_draft", "send_draft", "delete_emails", "email_command"))
+    assert "send_draft" not in bridge.tool_names
+    assert "delete_emails" not in bridge.tool_names
+    with pytest.raises(ToolError, match="特权白名单"):
+        await bridge.call_privileged("email_command", {})
+    with pytest.raises(ToolError, match="特权白名单"):
+        await bridge.call_privileged("send_email", {})
+
+    monkeypatch.setenv("MAILAGENT_DATA_DIR", str(tmp_path))
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        async def handler(name, args):
+            if name == "get_emails_content":
+                if args.get("email_ids") == ["gone"]:
+                    return types.CallToolResult(content=[types.TextContent(type="text", text='{"mailbox":"Drafts","emails":[]}')])
+                return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps({
+                    "mailbox": "Drafts",
+                    "emails": [{
+                        "email_id": "77",
+                        "revision": "rev-latest",
+                        "subject": "待发草稿",
+                        "to": ["alice@test.com"],
+                        "cc": [],
+                        "bcc": [],
+                        "body": "你好 Alice",
+                        "attachments": [],
+                    }],
+                }, ensure_ascii=False))])
+            if name == "send_draft":
+                if args.get("expected_revision") == "stale":
+                    return types.CallToolResult(content=[types.TextContent(type="text", text="DraftConflictError: 版本冲突")], is_error=True)
+                return types.CallToolResult(content=[types.TextContent(type="text", text='{"status":"sent"}')])
+            if name == "delete_emails":
+                if args.get("email_ids") == ["partial"]:
+                    return types.CallToolResult(content=[types.TextContent(type="text", text="Delete result [partial=failed]")])
+                return types.CallToolResult(content=[types.TextContent(type="text", text="Successfully deleted 1 email(s)")])
+            raise AssertionError(name)
+
+        live_bridge = make_fake_bridge(("get_emails_content", "send_draft", "delete_emails"), handler=handler)
+
+        async def _fake_get_bridge(_cfg=None):
+            return live_bridge
+
+        app.state.mcp_pool.get_bridge = _fake_get_bridge
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=ORIGIN,
+            headers={"Origin": ORIGIN, "X-MailAgent": "desktop"},
+        ) as client:
+            # 1. Draft preview
+            p = await client.post("/api/assistant/mcp-draft/preview", json={"account_name": "qq", "email_id": "77"})
+            assert p.status_code == 200
+            assert p.json()["revision"] == "rev-latest"
+            assert live_bridge.session.calls[-1][1]["mailbox_role"] == "drafts"
+            assert live_bridge.session.calls[-1][1]["mark_as_read"] is False
+
+            assert (await client.post("/api/assistant/mcp-draft/preview", json={"account_name": "qq", "email_id": "gone"})).status_code == 404
+
+            # 2. Draft send conflict -> 409; matching revision -> 200
+            conflict = await client.post("/api/assistant/mcp-draft/send", json={
+                "account_name": "qq", "email_id": "77", "expected_revision": "stale",
+            })
+            assert conflict.status_code == 409
+            ok_send = await client.post("/api/assistant/mcp-draft/send", json={
+                "account_name": "qq", "email_id": "77", "expected_revision": "rev-latest",
+            })
+            assert ok_send.status_code == 200 and ok_send.json()["sent"] is True
+
+            # 3. Delete email: partial -> 502; full -> 200
+            part = await client.post("/api/assistant/mcp-email/delete", json={
+                "account_name": "qq", "email_id": "partial", "mailbox": "INBOX",
+            })
+            assert part.status_code == 502
+            ok_del = await client.post("/api/assistant/mcp-email/delete", json={
+                "account_name": "qq", "email_id": "9", "mailbox": "INBOX",
+            })
+            assert ok_del.status_code == 200 and ok_del.json()["deleted"] is True
+
+        # CSRF checks on both privileged routes
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as bare:
+            assert (await bare.post("/api/assistant/mcp-draft/send", json={
+                "account_name": "qq", "email_id": "77", "expected_revision": "rev-latest",
+            })).status_code == 403
+            assert (await bare.post("/api/assistant/mcp-email/delete", json={
+                "account_name": "qq", "email_id": "9", "mailbox": "INBOX",
+            })).status_code == 403

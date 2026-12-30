@@ -7,6 +7,7 @@ from typing import Any
 from .mcp_client import CALL_TOOL_NAME
 
 _SOURCE_TOOLS = frozenset({"list_emails_metadata", "get_emails_content"})
+_DRAFT_TOOLS = frozenset({"save_draft", "update_draft"})
 
 
 def _parse_obj(raw: Any) -> dict[str, Any] | None:
@@ -107,6 +108,85 @@ def extract_sources_from_items(items) -> list[dict[str, Any]]:
 
 def extract_sources_from_turn_items(turn_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return extract_sources_from_items(
+        (
+            item.get("role"),
+            item.get("tool_name"),
+            item.get("tool_call_id"),
+            item.get("payload"),
+        )
+        for item in turn_items
+    )
+
+
+def extract_drafts_from_items(items) -> list[dict[str, Any]]:
+    """从工具记录提取待发送草稿卡片定位信息（同 email_id 取最新 revision，不含正文）。"""
+    calls: dict[str, tuple[str, dict[str, Any]]] = {}
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for role, tool_name, tool_call_id, raw_payload in items:
+        payload = _parse_obj(raw_payload)
+        if payload is None:
+            continue
+        if role == "assistant" and isinstance(payload.get("tool_calls"), list):
+            for tc in payload["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                cid = tc.get("id")
+                fn = tc.get("function")
+                if not isinstance(cid, str) or not isinstance(fn, dict):
+                    continue
+                raw_name = fn.get("name")
+                if not isinstance(raw_name, str):
+                    continue
+                calls[cid] = _unwrap_tool_call(raw_name, fn.get("arguments"))
+            continue
+        if role != "tool":
+            continue
+        call_info = calls.get(tool_call_id or "")
+        if call_info is not None:
+            target_name, target_args = call_info
+        else:
+            target_name, target_args = (tool_name or ""), {}
+        if target_name not in _DRAFT_TOOLS:
+            continue
+        content = _parse_obj(payload.get("content"))
+        if content is None or content.get("status") == "failed":
+            continue
+        account_name = target_args.get("account_name")
+        eid = content.get("email_id") or target_args.get("email_id")
+        revision = content.get("revision")
+        if not isinstance(account_name, str) or not account_name.strip():
+            continue
+        if eid is None or not isinstance(revision, str) or not revision.strip():
+            continue
+        account_name = account_name.strip()
+        email_id = str(eid).strip()
+        if not email_id:
+            continue
+        to_val = content.get("to") if isinstance(content.get("to"), list) else (
+            target_args.get("to") if isinstance(target_args.get("to"), list) else []
+        )
+        cc_val = content.get("cc") if isinstance(content.get("cc"), list) else (
+            target_args.get("cc") if isinstance(target_args.get("cc"), list) else []
+        )
+        subject_val = content.get("subject") if isinstance(content.get("subject"), str) else (
+            target_args.get("subject") if isinstance(target_args.get("subject"), str) else ""
+        )
+        mailbox_val = content.get("mailbox") if isinstance(content.get("mailbox"), str) else ""
+        by_key[(account_name, email_id)] = {
+            "account_name": account_name,
+            "mailbox": mailbox_val.strip() or None,
+            "email_id": email_id,
+            "revision": revision.strip(),
+            "subject": subject_val.strip() or "（无主题）",
+            "to": [str(x) for x in to_val if x],
+            "cc": [str(x) for x in cc_val if x],
+        }
+    return list(by_key.values())
+
+
+def extract_drafts_from_turn_items(turn_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return extract_drafts_from_items(
         (
             item.get("role"),
             item.get("tool_name"),

@@ -446,9 +446,10 @@ async def run_mcp_agent(
     )
 
     if run and answer.status == "done":
-        from .mcp_sources import extract_sources_from_turn_items
+        from .mcp_sources import extract_drafts_from_turn_items, extract_sources_from_turn_items
 
         run.sources = extract_sources_from_turn_items(agent.turn_items)
+        run.drafts = extract_drafts_from_turn_items(agent.turn_items)
         run.coverage = {
             "mode": "mcp",
             "server": bridge.server_name,
