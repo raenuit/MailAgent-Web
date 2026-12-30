@@ -63,8 +63,9 @@ def create_engine(path: Path) -> AsyncEngine:
 
 
 def init_database(path: Path) -> None:
-    """初始化瘦身后的 7 表 SQLite 数据库（幂等），绝不触碰旧版 mailagent.sqlite3。"""
+    """初始化瘦身后的 8 表 SQLite 数据库（幂等），绝不触碰旧版 mailagent.sqlite3。"""
     from mailagent_desktop.assistant import models as _assistant_models  # noqa: F401
+    from mailagent_desktop.assistant.digest import DEFAULT_DIGEST_PROMPT
     from mailagent_desktop.memory import models as _memory_models  # noqa: F401
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,5 +78,14 @@ def init_database(path: Path) -> None:
                 "INSERT OR IGNORE INTO memory_settings (id, enabled, confirmed_base_url, revision) "
                 "VALUES (1, 0, NULL, 1)"
             ))
+            now_text = utc_now().isoformat(sep=" ", timespec="microseconds")
+            conn.execute(
+                text(
+                    "INSERT OR IGNORE INTO digest_settings "
+                    "(id, enabled, time_hhmm, catch_up, prompt, updated_at) "
+                    "VALUES (1, 0, '09:00', 1, :prompt, :now)"
+                ),
+                {"prompt": DEFAULT_DIGEST_PROMPT, "now": now_text},
+            )
     finally:
         engine.dispose()

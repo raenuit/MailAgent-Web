@@ -98,7 +98,8 @@ async def test_seed_eval_db_creates_seven_tables(tmp_path):
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert tables - {"sqlite_sequence"} == {
             "model_settings", "chat_conversations", "chat_turns",
-            "chat_context_state", "chat_context_items", "memories", "memory_settings",
+            "chat_context_state", "chat_context_items", "digest_settings",
+            "memories", "memory_settings",
         }
         assert con.execute("SELECT count(*) FROM chat_conversations").fetchone()[0] == 6
     finally:

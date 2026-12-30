@@ -38,6 +38,7 @@ def test_seven_table_schema_and_idempotency(path):
             "chat_turns",
             "chat_context_state",
             "chat_context_items",
+            "digest_settings",
             "memories",
             "memory_settings",
         }

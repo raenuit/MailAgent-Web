@@ -87,3 +87,21 @@ class ChatContextItem(Base):
     tool_call_id: Mapped[str | None] = mapped_column(Text)
     tool_name: Mapped[str | None] = mapped_column(Text)
     is_cleared: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class DigestSettings(Base):
+    __tablename__ = "digest_settings"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_digest_singleton"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    time_hhmm: Mapped[str] = mapped_column(Text, default="09:00")
+    catch_up: Mapped[bool] = mapped_column(Boolean, default=True)
+    prompt: Mapped[str] = mapped_column(Text)
+    last_run_date: Mapped[str | None] = mapped_column(Text)
+    last_run_at: Mapped[datetime | None] = mapped_column(UTCText)
+    last_status: Mapped[str | None] = mapped_column(Text)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    last_conversation_id: Mapped[str | None] = mapped_column(Text)
+    seen_conversation_id: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(UTCText, default=utc_now, onupdate=utc_now)

@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from mailagent_desktop.assistant.digest import DigestScheduler
 from mailagent_desktop.assistant.mcp_client import MCPBridgePool
 from mailagent_desktop.assistant.router import router as assistant_router
 from mailagent_desktop.config import database_path
@@ -43,11 +44,14 @@ async def lifespan(app: FastAPI):
         app.state.deleting_conversations = set()
         app.state.mcp_pool = MCPBridgePool()
         app.state.mcp_accounts_lock = asyncio.Lock()
+        app.state.digest_scheduler = DigestScheduler(app)
         async with app.state.sessions() as session:
             await session.execute(text("SELECT 1 FROM model_settings LIMIT 1"))
+        app.state.digest_scheduler.start()
         try:
             yield
         finally:
+            await app.state.digest_scheduler.stop()
             await app.state.dreaming.cancel()
             runs = list(app.state.running_agents.values())
             for run in runs:

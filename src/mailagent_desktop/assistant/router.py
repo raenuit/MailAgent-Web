@@ -19,7 +19,7 @@ from mailagent_desktop.memory.retrieval import MemoryChanged
 from mailagent_desktop.skills import SkillRegistry
 from mailagent_desktop.storage.secrets import CredentialError
 
-from . import history, mcp_accounts, settings
+from . import digest, history, mcp_accounts, settings
 from .chat import ChatRun
 from .conversation import FollowUp
 from .history import HistoryConflict, HistoryScope, create_conversation
@@ -840,3 +840,44 @@ async def cancel_chat(request: Request):
     if run:
         run.cancel()
     return {"stopping": bool(run and run.stopping)}
+
+
+@router.get("/digest")
+async def get_digest_settings(request: Request):
+    scheduler = getattr(request.app.state, "digest_scheduler", None)
+    return await digest.get_state(_sessions(request), running=bool(scheduler and scheduler.running))
+
+
+@router.put("/digest")
+async def save_digest_settings(request: Request):
+    try:
+        data = digest.DigestSettingsInput.model_validate_json(await request.body())
+    except ValueError:
+        raise HTTPException(422, "请检查提醒时间（HH:MM）和简报指令（1～1000 字）。") from None
+    scheduler = getattr(request.app.state, "digest_scheduler", None)
+    return await digest.update_settings(_sessions(request), data, running=bool(scheduler and scheduler.running))
+
+
+@router.post("/digest/run", status_code=202)
+async def run_digest_now(request: Request):
+    scheduler = getattr(request.app.state, "digest_scheduler", None)
+    if scheduler is None:
+        raise HTTPException(503, "定时简报调度器尚未初始化。")
+    if not scheduler.trigger_manual():
+        raise HTTPException(409, "今日简报正在生成中，请稍候。")
+    return {"started": True}
+
+
+@router.post("/digest/seen")
+async def mark_digest_seen(request: Request):
+    cid: str | None = None
+    try:
+        raw = await request.body()
+        if raw.strip():
+            body = json.loads(raw)
+            if isinstance(body, dict) and isinstance(body.get("conversation_id"), str):
+                cid = body["conversation_id"].strip() or None
+    except ValueError:
+        raise HTTPException(422, "无效的参数。") from None
+    scheduler = getattr(request.app.state, "digest_scheduler", None)
+    return await digest.mark_seen(_sessions(request), cid, running=bool(scheduler and scheduler.running))
