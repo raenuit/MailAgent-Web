@@ -31,6 +31,28 @@ function lineAround(text: string, pos: number): string {
   return text.slice(start === -1 ? 0 : start + 1, end === -1 ? text.length : end)
 }
 
+const QUOTE_PAIRS: readonly (readonly [string, string])[] = [
+  ['「', '」'],
+  ['『', '』'],
+  ['“', '”'],
+  ['"', '"'],
+  ['《', '》'],
+  ["'", "'"],
+]
+const EMPTY_SUBJECT_MARKERS = ['（无主题）', '(无主题)', '(no subject)', '（no subject）'] as const
+const EMPTY_SUBJECT_ALIASES = new Set(['', '无主题', 'no subject', ...EMPTY_SUBJECT_MARKERS])
+
+function expandWrappingQuotes(content: string, start: number, end: number): { start: number, end: number } {
+  if (start > 0 && end < content.length) {
+    const before = content[start - 1]
+    const after = content[end]
+    if (QUOTE_PAIRS.some(([open, close]) => before === open && after === close)) {
+      return { start: start - 1, end: end + 1 }
+    }
+  }
+  return { start, end }
+}
+
 const segments = computed<Segment[]>(() => {
   const content = props.text || ''
   const rawSources = props.sources ?? []
@@ -38,20 +60,36 @@ const segments = computed<Segment[]>(() => {
     return [{ kind: 'text', value: content }]
   }
 
-  // 过滤极短主题（避免 "Re" 之类误挂），按主题长度降序匹配以优先命中完整标题。
-  const bySubject = new Map<string, EmailSource[]>()
+  // 分三级匹配，既不丢掉短主题/无主题邮件，又避免正文里的「你好」「hi」误挂图标：
+  // 1) >=4 字符：直接子串匹配（按长度降序；若被成对引号包裹则把图标放到右引号后）
+  // 2) 1~3 字符：仅匹配成对引号包裹的写法（如「ji」「测试」），图标放在右引号后
+  // 3) 空/无主题别名（兼容半角 (无主题) 与全角 （无主题））：统一匹配占位标记
+  const longBySubject = new Map<string, EmailSource[]>()
+  const shortBySubject = new Map<string, EmailSource[]>()
+  const emptyPool: EmailSource[] = []
+
+  const pushBucket = (map: Map<string, EmailSource[]>, key: string, src: EmailSource) => {
+    const bucket = map.get(key)
+    if (bucket) bucket.push(src)
+    else map.set(key, [src])
+  }
+
   for (const src of rawSources) {
     const subj = (src.subject || '').trim()
-    if (subj.length < 4) continue
     const key = subj.toLowerCase()
-    const bucket = bySubject.get(key)
-    if (bucket) bucket.push(src)
-    else bySubject.set(key, [src])
+    if (EMPTY_SUBJECT_ALIASES.has(key)) {
+      emptyPool.push(src)
+    } else if (subj.length >= 4) {
+      pushBucket(longBySubject, key, src)
+    } else {
+      pushBucket(shortBySubject, key, src)
+    }
   }
-  if (!bySubject.size) return [{ kind: 'text', value: content }]
+  if (!longBySubject.size && !shortBySubject.size && !emptyPool.length) {
+    return [{ kind: 'text', value: content }]
+  }
 
   const lower = content.toLowerCase()
-  const subjects = [...bySubject.keys()].sort((a, b) => b.length - a.length)
   const taken: { start: number, end: number }[] = []
   const hits: { end: number, source: EmailSource }[] = []
   const used = new Set<EmailSource>()
@@ -59,22 +97,46 @@ const segments = computed<Segment[]>(() => {
   const overlaps = (start: number, end: number) =>
     taken.some(span => start < span.end && end > span.start)
 
-  for (const key of subjects) {
-    const pool = bySubject.get(key) ?? []
-    let from = 0
-    while (from < lower.length && used.size < rawSources.length) {
-      const idx = lower.indexOf(key, from)
-      if (idx === -1) break
-      const end = idx + key.length
-      from = idx + 1
-      if (overlaps(idx, end)) continue
-      const remaining = pool.filter(s => !used.has(s))
-      if (!remaining.length) break
-      const chosen = pickSource(remaining, lineAround(content, idx))
-      used.add(chosen)
-      taken.push({ start: idx, end })
-      hits.push({ end, source: chosen })
+  const recordMatch = (pool: EmailSource[], start: number, end: number): boolean => {
+    if (overlaps(start, end)) return false
+    const remaining = pool.filter(s => !used.has(s))
+    if (!remaining.length) return false
+    const chosen = pickSource(remaining, lineAround(content, start))
+    used.add(chosen)
+    taken.push({ start, end })
+    hits.push({ end, source: chosen })
+    return true
+  }
+
+  const scanTokens = (tokens: readonly string[], pool: EmailSource[], snapQuotes = false) => {
+    const positions: { start: number, end: number }[] = []
+    for (const token of tokens) {
+      let from = 0
+      while (from < lower.length) {
+        const idx = lower.indexOf(token, from)
+        if (idx === -1) break
+        const span = snapQuotes
+          ? expandWrappingQuotes(content, idx, idx + token.length)
+          : { start: idx, end: idx + token.length }
+        positions.push(span)
+        from = idx + 1
+      }
     }
+    positions.sort((a, b) => a.start - b.start)
+    for (const pos of positions) {
+      if (used.size >= rawSources.length) break
+      recordMatch(pool, pos.start, pos.end)
+    }
+  }
+
+  for (const key of [...longBySubject.keys()].sort((a, b) => b.length - a.length)) {
+    scanTokens([key], longBySubject.get(key) ?? [], true)
+  }
+  for (const key of [...shortBySubject.keys()].sort((a, b) => b.length - a.length)) {
+    scanTokens(QUOTE_PAIRS.map(([open, close]) => `${open}${key}${close}`), shortBySubject.get(key) ?? [])
+  }
+  if (emptyPool.length) {
+    scanTokens(EMPTY_SUBJECT_MARKERS, emptyPool)
   }
 
   if (!hits.length) return [{ kind: 'text', value: content }]
@@ -96,7 +158,7 @@ const segments = computed<Segment[]>(() => {
 })
 
 function tooltip(src: EmailSource): string {
-  const parts = [src.subject]
+  const parts = [src.subject || '（无主题）']
   if (src.sender) parts.push(src.sender)
   if (src.date) parts.push(src.date.slice(0, 10))
   return '点击查看原信：' + parts.join(' · ')

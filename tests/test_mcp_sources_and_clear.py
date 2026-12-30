@@ -77,6 +77,42 @@ def test_extract_sources_unwraps_call_mcp_tool_and_dedups():
     assert sources[1]["email_id"] == "11"
 
 
+def test_extract_sources_keeps_short_and_empty_subjects():
+    rows = [
+        ("assistant", None, None, json.dumps({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "tc1",
+                "function": {
+                    "name": CALL_TOOL_NAME,
+                    "arguments": json.dumps({
+                        "name": "list_emails_metadata",
+                        "arguments": {"account_name": "qq", "mailbox": "INBOX"},
+                    }),
+                },
+            }],
+        })),
+        ("tool", CALL_TOOL_NAME, "tc1", json.dumps({
+            "role": "tool",
+            "tool_call_id": "tc1",
+            "content": json.dumps({
+                "mailbox": "INBOX",
+                "emails": [
+                    {"email_id": "1", "subject": "ji", "sender": "a@test.com", "date": "2026-12-15T05:57:37Z"},
+                    {"email_id": "2", "subject": "", "sender": "a@test.com", "date": "2025-08-30T01:00:00Z"},
+                    {"email_id": "3", "subject": None, "sender": "a@test.com", "date": "2025-08-29T01:00:00Z"},
+                ],
+            }),
+        })),
+    ]
+    sources = extract_sources_from_items(rows)
+    assert [(s["email_id"], s["subject"]) for s in sources] == [
+        ("1", "ji"),
+        ("2", ""),
+        ("3", ""),
+    ]
+
+
 async def test_logical_clear_preserves_raw_payload_and_history_sources(tmp_path: Path):
     db_path = tmp_path / "mailagent_mcp.sqlite3"
     init_database(db_path)

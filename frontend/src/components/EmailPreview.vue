@@ -63,7 +63,7 @@ onBeforeUnmount(() => {
       <header class="head flex items-start gap-3">
         <Mail class="symbol"/>
         <div class="min-w-0 flex-1">
-          <h2 id="mail-preview-title">{{ detail?.subject || props.source.subject }}</h2>
+          <h2 id="mail-preview-title">{{ detail?.subject || props.source.subject || '（无主题）' }}</h2>
           <p class="sub">{{ props.source.account_name }} · {{ detail?.mailbox || props.source.mailbox || props.source.mailbox_role || 'INBOX' }}（只读 · 不改变未读状态）</p>
         </div>
         <button class="icon" type="button" aria-label="关闭原信" @click="emit('close')"><X/></button>

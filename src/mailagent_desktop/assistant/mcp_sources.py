@@ -85,11 +85,12 @@ def extract_sources_from_items(items) -> list[dict[str, Any]]:
                 continue
             eid = entry.get("email_id")
             subject = entry.get("subject")
-            if eid is None or not isinstance(subject, str) or not subject.strip():
+            if eid is None:
                 continue
             email_id = str(eid).strip()
             if not email_id:
                 continue
+            clean_subject = subject.strip() if isinstance(subject, str) else ""
             key = (account_name, mailbox or mailbox_role or "INBOX", email_id)
             if key in seen:
                 continue
@@ -99,7 +100,7 @@ def extract_sources_from_items(items) -> list[dict[str, Any]]:
                 "mailbox": mailbox,
                 "mailbox_role": None if mailbox else mailbox_role,
                 "email_id": email_id,
-                "subject": subject.strip(),
+                "subject": clean_subject,
                 "sender": str(entry.get("sender") or "").strip(),
                 "date": str(entry.get("date") or "").strip(),
             })
