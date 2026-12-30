@@ -394,3 +394,123 @@ async def test_privileged_channel_separation_and_hitl_send_delete_endpoints(tmp_
             assert (await bare.post("/api/assistant/mcp-email/delete", json={
                 "account_name": "qq", "email_id": "9", "mailbox": "INBOX",
             })).status_code == 403
+
+
+async def test_draft_attachment_upload_remove_and_cleanup(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MAILAGENT_DATA_DIR", str(tmp_path))
+    app = create_app()
+    seen_staged_paths: list[Path] = []
+    current_attachments: list[dict] = []
+
+    async with app.router.lifespan_context(app):
+        async def handler(name, args):
+            if name == "update_draft":
+                if args.get("add_attachments"):
+                    p = Path(args["add_attachments"][0])
+                    seen_staged_paths.append(p)
+                    assert p.exists()
+                    assert p.read_bytes() == b"hello attachment"
+                    if args.get("expected_revision") == "stale":
+                        return types.CallToolResult(
+                            content=[types.TextContent(type="text", text="DraftConflictError: conflict")],
+                            is_error=True,
+                        )
+                    current_attachments.clear()
+                    current_attachments.append({"attachment_id": "outer:1", "filename": p.name})
+                    return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps({
+                        "status": "succeeded",
+                        "mailbox": "Drafts",
+                        "email_id": "78",
+                        "message_id": "<m@test>",
+                        "revision": "rev-2",
+                        "reconciliation_needed": False,
+                    }))])
+                if args.get("remove_attachment_ids"):
+                    assert args["remove_attachment_ids"] == ["outer:1"]
+                    current_attachments.clear()
+                    return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps({
+                        "status": "succeeded",
+                        "mailbox": "Drafts",
+                        "email_id": "79",
+                        "message_id": "<m@test>",
+                        "revision": "rev-3",
+                        "reconciliation_needed": False,
+                    }))])
+            if name == "get_emails_content":
+                assert args.get("include_attachment_details") is True
+                eid = args["email_ids"][0]
+                rev = {"77": "rev-1", "78": "rev-2", "79": "rev-3"}.get(eid, "rev-1")
+                return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps({
+                    "mailbox": "Drafts",
+                    "emails": [{
+                        "email_id": eid,
+                        "revision": rev,
+                        "subject": "带附件草稿",
+                        "to": ["alice@test.com"],
+                        "cc": [],
+                        "bcc": [],
+                        "body": "请查收",
+                        "attachments": [{"filename": a["filename"], "size": 16} for a in current_attachments],
+                        "attachment_details": list(current_attachments),
+                    }],
+                }, ensure_ascii=False))])
+            raise AssertionError(name)
+
+        live_bridge = make_fake_bridge(("get_emails_content", "update_draft"), handler=handler)
+
+        async def _fake_get_bridge(_cfg=None):
+            return live_bridge
+
+        app.state.mcp_pool.get_bridge = _fake_get_bridge
+        upload_root = tmp_path / "draft_uploads"
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=ORIGIN,
+            headers={"Origin": ORIGIN, "X-MailAgent": "desktop"},
+        ) as client:
+            # 上传成功：路径穿越文件名被清洗，返回新 email_id/revision 与 outer:1，且临时文件已清理
+            up = await client.post(
+                "/api/assistant/mcp-draft/attachments",
+                data={"account_name": "qq", "email_id": "77", "expected_revision": "rev-1"},
+                files={"file": ("..\\evil:name?.txt", b"hello attachment", "text/plain")},
+            )
+            assert up.status_code == 200
+            body = up.json()
+            assert body["email_id"] == "78" and body["revision"] == "rev-2"
+            assert body["attachments"] == [{"id": "outer:1", "name": "evil_name_.txt", "size": 16}]
+            assert seen_staged_paths[-1].name == "evil_name_.txt"
+            assert not seen_staged_paths[-1].exists()
+            assert list(upload_root.iterdir()) == []
+
+            # 冲突 -> 409，同样清理临时文件
+            conflict = await client.post(
+                "/api/assistant/mcp-draft/attachments",
+                data={"account_name": "qq", "email_id": "77", "expected_revision": "stale"},
+                files={"file": ("a.txt", b"hello attachment", "text/plain")},
+            )
+            assert conflict.status_code == 409
+            assert list(upload_root.iterdir()) == []
+
+            # 移除附件：返回 email_id=79 / rev-3，附件清空
+            bad_rm = await client.post("/api/assistant/mcp-draft/attachments/remove", json={
+                "account_name": "qq", "email_id": "78", "expected_revision": "rev-2", "attachment_id": "bad-id",
+            })
+            assert bad_rm.status_code == 422
+            rm = await client.post("/api/assistant/mcp-draft/attachments/remove", json={
+                "account_name": "qq", "email_id": "78", "expected_revision": "rev-2", "attachment_id": "outer:1",
+            })
+            assert rm.status_code == 200
+            assert rm.json()["email_id"] == "79" and rm.json()["revision"] == "rev-3"
+            assert rm.json()["attachments"] == []
+
+        # CSRF 校验
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as bare:
+            assert (await bare.post(
+                "/api/assistant/mcp-draft/attachments",
+                data={"account_name": "qq", "email_id": "77", "expected_revision": "rev-1"},
+                files={"file": ("a.txt", b"x", "text/plain")},
+            )).status_code == 403
+            assert (await bare.post("/api/assistant/mcp-draft/attachments/remove", json={
+                "account_name": "qq", "email_id": "78", "expected_revision": "rev-2", "attachment_id": "outer:1",
+            })).status_code == 403

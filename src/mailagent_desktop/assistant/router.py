@@ -1,12 +1,18 @@
 import asyncio
 import json
+from pathlib import Path as FilePath
+import re
+import shutil
 from typing import Annotated
+import uuid
 
 import anyio
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.datastructures import UploadFile
 
+from mailagent_desktop.config import database_path
 from mailagent_desktop.llm.client import ModelError
 from mailagent_desktop.memory.retrieval import MemoryChanged
 from mailagent_desktop.skills import SkillRegistry
@@ -142,6 +148,20 @@ class DraftSendInput(BaseModel):
     expected_revision: str = Field(min_length=1, max_length=256)
 
 
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+_UPLOAD_CHUNK_BYTES = 256 * 1024
+_OUTER_ATTACHMENT_ID_RE = re.compile(r"^outer:[1-9][0-9]{0,7}$")
+_BAD_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+
+
+class DraftAttachmentRemoveInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+    account_name: str = Field(min_length=1, max_length=64)
+    email_id: str = Field(min_length=1, max_length=128)
+    expected_revision: str = Field(min_length=1, max_length=256)
+    attachment_id: str = Field(min_length=7, max_length=14, pattern=r"^outer:[1-9][0-9]{0,7}$")
+
+
 class EmailDeleteInput(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
     account_name: str = Field(min_length=1, max_length=64)
@@ -149,20 +169,93 @@ class EmailDeleteInput(BaseModel):
     mailbox: str = Field(default="INBOX", min_length=1, max_length=255)
 
 
-@router.post("/mcp-draft/preview")
-async def preview_mcp_draft(request: Request):
+def _sanitize_upload_filename(raw_name: str | None) -> str:
+    base = (raw_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    cleaned = _BAD_FILENAME_CHARS_RE.sub("_", base).rstrip(" .")
+    if not cleaned or cleaned in {".", ".."}:
+        return "attachment"
+    if len(cleaned) <= 180:
+        return cleaned
+    p = FilePath(cleaned)
+    suffix = p.suffix[:32]
+    stem = cleaned[: 180 - len(suffix)].rstrip(" .") or "attachment"
+    return f"{stem}{suffix}"
+
+
+def _draft_upload_root() -> FilePath:
+    root = database_path().resolve().parent / "draft_uploads"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _parse_draft_attachments(item: dict) -> list[dict]:
+    size_by_name: dict[str, int] = {}
+    raw_atts = item.get("attachments")
+    fallback_atts: list[dict] = []
+    if isinstance(raw_atts, list):
+        for att in raw_atts:
+            if isinstance(att, dict):
+                name = str(att.get("filename") or att.get("name") or "未命名附件")
+                size = att.get("size")
+                if isinstance(size, int) and size >= 0:
+                    size_by_name.setdefault(name, size)
+                fallback_atts.append({"id": None, "name": name, "size": size})
+            elif isinstance(att, str) and att.strip():
+                fallback_atts.append({"id": None, "name": att.strip(), "size": None})
+
+    details = item.get("attachment_details")
+    if isinstance(details, list) and details:
+        out: list[dict] = []
+        for entry in details:
+            if not isinstance(entry, dict):
+                continue
+            att_id = entry.get("attachment_id")
+            name = str(entry.get("filename") or entry.get("name") or "未命名附件")
+            size = entry.get("size")
+            if not isinstance(size, int):
+                size = size_by_name.get(name)
+            out.append({
+                "id": att_id if isinstance(att_id, str) and _OUTER_ATTACHMENT_ID_RE.match(att_id) else None,
+                "name": name,
+                "size": size,
+            })
+        return out
+    return fallback_atts
+
+
+def _draft_tool_error(exc: ToolError) -> HTTPException:
+    msg = str(exc)
+    lower = msg.lower()
+    if "conflict" in lower or "revision" in lower or "版本冲突" in msg:
+        return HTTPException(409, "草稿已被修改，请点击「刷新草稿」核对最新内容后再操作。")
+    if any(tok in lower for tok in ("local attachment", "source director", "disabled by policy", "outside the allowed")):
+        return HTTPException(
+            502,
+            "外部邮箱服务未放行本机附件目录，请检查 mcp-email-server 的 local_attachment_access 与 attachment_source_directories 设置。",
+        )
+    return HTTPException(502, msg)
+
+
+def _new_draft_id_from_update(raw_content: str) -> str:
     try:
-        payload = DraftPreviewInput.model_validate_json(await request.body())
+        data = json.loads(raw_content)
     except ValueError:
-        raise HTTPException(422, "无效的草稿定位参数。") from None
-    pool: MCPBridgePool | None = getattr(request.app.state, "mcp_pool", None)
-    if pool is None:
-        raise HTTPException(503, "MCP 服务尚未初始化。")
+        raise HTTPException(502, "更新草稿返回格式无法解析。") from None
+    if not isinstance(data, dict) or data.get("status") != "succeeded":
+        raise HTTPException(502, "更新草稿状态未确认，请点击「刷新草稿」核实邮箱最新状态。")
+    new_id = data.get("email_id")
+    if not isinstance(new_id, str) or not new_id.strip():
+        raise HTTPException(502, "更新草稿未返回新的 email_id，请点击「刷新草稿」核实。")
+    return new_id.strip()
+
+
+async def _load_draft_detail(pool: MCPBridgePool, account_name: str, email_id: str) -> dict:
     args = {
-        "account_name": payload.account_name,
-        "email_ids": [payload.email_id],
+        "account_name": account_name,
+        "email_ids": [email_id],
         "mailbox_role": "drafts",
         "mark_as_read": False,
+        "include_attachment_details": True,
     }
     try:
         bridge = await pool.get_bridge()
@@ -182,29 +275,123 @@ async def preview_mcp_draft(request: Request):
     revision = item.get("revision")
     if not isinstance(revision, str) or not revision.strip():
         raise HTTPException(502, "草稿未返回版本标识 revision，无法安全发送。")
-    raw_atts = item.get("attachments")
-    attachments = []
-    if isinstance(raw_atts, list):
-        for att in raw_atts:
-            if isinstance(att, dict):
-                attachments.append({
-                    "name": str(att.get("filename") or att.get("name") or "未命名附件"),
-                    "size": att.get("size"),
-                })
-            elif isinstance(att, str) and att.strip():
-                attachments.append({"name": att.strip(), "size": None})
     return {
-        "account_name": payload.account_name,
+        "account_name": account_name,
         "mailbox": str(parsed.get("mailbox") or "Drafts"),
-        "email_id": str(item.get("email_id") or payload.email_id),
+        "email_id": str(item.get("email_id") or email_id),
         "revision": revision.strip(),
         "subject": str(item.get("subject") or "（无主题）"),
         "to": item.get("to") if isinstance(item.get("to"), list) else [],
         "cc": item.get("cc") if isinstance(item.get("cc"), list) else [],
         "bcc": item.get("bcc") if isinstance(item.get("bcc"), list) else [],
         "body": str(item.get("body") or item.get("text") or ""),
-        "attachments": attachments,
+        "attachments": _parse_draft_attachments(item),
     }
+
+
+@router.post("/mcp-draft/preview")
+async def preview_mcp_draft(request: Request):
+    try:
+        payload = DraftPreviewInput.model_validate_json(await request.body())
+    except ValueError:
+        raise HTTPException(422, "无效的草稿定位参数。") from None
+    pool: MCPBridgePool | None = getattr(request.app.state, "mcp_pool", None)
+    if pool is None:
+        raise HTTPException(503, "MCP 服务尚未初始化。")
+    return await _load_draft_detail(pool, payload.account_name, payload.email_id)
+
+
+@router.post("/mcp-draft/attachments")
+async def upload_mcp_draft_attachment(request: Request):
+    """网页上传单个附件到受控临时目录，通过 update_draft 附加到草稿后立即清理临时文件。"""
+    pool: MCPBridgePool | None = getattr(request.app.state, "mcp_pool", None)
+    if pool is None:
+        raise HTTPException(503, "MCP 服务尚未初始化。")
+    try:
+        form = await request.form()
+    except Exception:
+        raise HTTPException(422, "附件表单解析失败。") from None
+    upload = form.get("file")
+    if not isinstance(upload, UploadFile):
+        raise HTTPException(422, "请选择要上传的附件文件。")
+    try:
+        payload = DraftSendInput.model_validate({
+            "account_name": str(form.get("account_name") or ""),
+            "email_id": str(form.get("email_id") or ""),
+            "expected_revision": str(form.get("expected_revision") or ""),
+        })
+    except ValueError:
+        await upload.close()
+        raise HTTPException(422, "无效的草稿定位或版本参数。") from None
+
+    stage_root = _draft_upload_root()
+    stage_dir = stage_root / uuid.uuid4().hex
+    stage_dir.mkdir(parents=True, exist_ok=False)
+    safe_name = _sanitize_upload_filename(upload.filename)
+    staged_path = (stage_dir / safe_name).resolve()
+    if staged_path.parent != stage_dir.resolve():
+        await upload.close()
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise HTTPException(422, "非法的附件文件名。")
+
+    new_email_id = ""
+    try:
+        total = 0
+        with staged_path.open("wb") as out:
+            while True:
+                chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_ATTACHMENT_BYTES:
+                    raise HTTPException(413, "单个附件大小不能超过 25 MB。")
+                out.write(chunk)
+        async with _action_lock(request):
+            try:
+                bridge = await pool.get_bridge()
+                result = await bridge.call_tool("update_draft", json.dumps({
+                    "account_name": payload.account_name,
+                    "email_id": payload.email_id,
+                    "expected_revision": payload.expected_revision,
+                    "add_attachments": [str(staged_path)],
+                }, ensure_ascii=False))
+            except ToolError as exc:
+                raise _draft_tool_error(exc) from None
+            except Exception:
+                raise HTTPException(502, "添加附件失败，请检查网络或外部邮箱服务状态后重试。") from None
+        new_email_id = _new_draft_id_from_update(result.content)
+    finally:
+        await upload.close()
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    return await _load_draft_detail(pool, payload.account_name, new_email_id)
+
+
+@router.post("/mcp-draft/attachments/remove")
+async def remove_mcp_draft_attachment(request: Request):
+    """按 outer:<n> ID 从当前草稿移除一个附件并返回刷新后的草稿详情。"""
+    try:
+        payload = DraftAttachmentRemoveInput.model_validate_json(await request.body())
+    except ValueError:
+        raise HTTPException(422, "无效的附件移除参数。") from None
+    pool: MCPBridgePool | None = getattr(request.app.state, "mcp_pool", None)
+    if pool is None:
+        raise HTTPException(503, "MCP 服务尚未初始化。")
+    async with _action_lock(request):
+        try:
+            bridge = await pool.get_bridge()
+            result = await bridge.call_tool("update_draft", json.dumps({
+                "account_name": payload.account_name,
+                "email_id": payload.email_id,
+                "expected_revision": payload.expected_revision,
+                "remove_attachment_ids": [payload.attachment_id],
+            }, ensure_ascii=False))
+        except ToolError as exc:
+            raise _draft_tool_error(exc) from None
+        except Exception:
+            raise HTTPException(502, "移除附件失败，请检查网络或外部邮箱服务状态后重试。") from None
+    new_email_id = _new_draft_id_from_update(result.content)
+    return await _load_draft_detail(pool, payload.account_name, new_email_id)
 
 
 @router.post("/mcp-draft/send")

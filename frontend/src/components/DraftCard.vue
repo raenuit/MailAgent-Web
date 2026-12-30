@@ -1,18 +1,51 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
-import { Check, LoaderCircle, Paperclip, Send, X } from '@lucide/vue'
-import { previewDraft, sendDraft, type DraftDetail, type DraftRef } from '../api/chat'
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { Check, LoaderCircle, Paperclip, Send, Upload, X } from '@lucide/vue'
+import {
+  previewDraft,
+  removeDraftAttachment,
+  sendDraft,
+  uploadDraftAttachment,
+  type DraftDetail,
+  type DraftRef,
+} from '../api/chat'
 
 const props = defineProps<{ draft: DraftRef }>()
 
 const dialog = ref<HTMLDialogElement>()
+const fileInput = ref<HTMLInputElement>()
 const open = ref(false)
 const loading = ref(false)
 const sending = ref(false)
+const attBusy = ref<'upload' | 'remove' | null>(null)
 const sent = ref(false)
 const error = ref('')
+const currentRef = ref<DraftRef>({ ...props.draft })
 const detail = ref<DraftDetail | null>(null)
 let controller: AbortController | undefined
+
+const busy = computed(() => loading.value || sending.value || attBusy.value !== null)
+
+function syncRef(next: DraftDetail) {
+  detail.value = next
+  currentRef.value = {
+    ...currentRef.value,
+    account_name: next.account_name,
+    mailbox: next.mailbox,
+    email_id: next.email_id,
+    revision: next.revision,
+    subject: next.subject,
+    to: next.to,
+    cc: next.cc,
+  }
+}
+
+function formatSize(size?: number | null): string {
+  if (!size || size <= 0) return ''
+  if (size < 1024) return `${size} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+  return `${(size / 1024 / 1024).toFixed(1)} MB`
+}
 
 async function loadLatest() {
   controller?.abort()
@@ -20,7 +53,7 @@ async function loadLatest() {
   loading.value = true
   error.value = ''
   try {
-    detail.value = await previewDraft(props.draft, controller.signal)
+    syncRef(await previewDraft(currentRef.value, controller.signal))
   } catch (e) {
     if (!controller.signal.aborted) {
       error.value = e instanceof Error ? e.message : '读取草稿失败'
@@ -38,14 +71,65 @@ async function openConfirm() {
 }
 
 function closeConfirm() {
-  if (sending.value) return
+  if (sending.value || attBusy.value !== null) return
   controller?.abort()
   open.value = false
   dialog.value?.close()
 }
 
+function pickFiles() {
+  if (busy.value || !detail.value) return
+  fileInput.value?.click()
+}
+
+async function onFilesSelected(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = ''
+  if (!files.length || !detail.value || busy.value) return
+  attBusy.value = 'upload'
+  error.value = ''
+  try {
+    for (const file of files) {
+      if (file.size > 25 * 1024 * 1024) {
+        throw new Error(`附件「${file.name}」超过 25 MB 上限。`)
+      }
+      const next = await uploadDraftAttachment(
+        detail.value.account_name,
+        detail.value.email_id,
+        detail.value.revision,
+        file,
+      )
+      syncRef(next)
+    }
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '上传附件失败'
+  } finally {
+    attBusy.value = null
+  }
+}
+
+async function onRemoveAttachment(attId: string) {
+  if (!detail.value || busy.value) return
+  attBusy.value = 'remove'
+  error.value = ''
+  try {
+    const next = await removeDraftAttachment(
+      detail.value.account_name,
+      detail.value.email_id,
+      detail.value.revision,
+      attId,
+    )
+    syncRef(next)
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '移除附件失败'
+  } finally {
+    attBusy.value = null
+  }
+}
+
 async function confirmSend() {
-  if (!detail.value || sending.value || sent.value || !detail.value.to.length) return
+  if (!detail.value || busy.value || sent.value || !detail.value.to.length) return
   sending.value = true
   error.value = ''
   try {
@@ -70,11 +154,11 @@ onBeforeUnmount(() => {
     <div class="info">
       <div class="title-row">
         <span class="tag">{{ sent ? '已发送' : '待确认草稿' }}</span>
-        <strong>{{ draft.subject }}</strong>
+        <strong>{{ currentRef.subject }}</strong>
       </div>
       <p class="sub">
-        账号：{{ draft.account_name }}
-        <template v-if="draft.to.length"> · 收件人：{{ draft.to.join('，') }}</template>
+        账号：{{ currentRef.account_name }}
+        <template v-if="currentRef.to.length"> · 收件人：{{ currentRef.to.join('，') }}</template>
         <template v-else> · （未填写收件人）</template>
       </p>
     </div>
@@ -92,7 +176,7 @@ onBeforeUnmount(() => {
           <h2 id="draft-send-title">核对并发送草稿</h2>
           <p class="hint">仅在你亲手点击「确认发送」后通过乐观锁 <code>send_draft</code> 发出；AI 无发信权限。</p>
         </div>
-        <button class="icon" type="button" aria-label="取消发送" :disabled="sending" @click="closeConfirm"><X/></button>
+        <button class="icon" type="button" aria-label="取消发送" :disabled="sending || attBusy !== null" @click="closeConfirm"><X/></button>
       </header>
 
       <div v-if="loading" class="state">
@@ -106,9 +190,32 @@ onBeforeUnmount(() => {
           <div v-if="detail.bcc.length"><dt>密送</dt><dd>{{ detail.bcc.join('，') }}</dd></div>
           <div><dt>主题</dt><dd>{{ detail.subject }}</dd></div>
         </dl>
-        <div v-if="detail.attachments.length" class="atts">
-          <p class="att-title flex items-center gap-1"><Paperclip :size="13"/> 附件（{{ detail.attachments.length }}）</p>
-          <span>{{ detail.attachments.map(a => a.name).join('、') }}</span>
+        <div class="atts">
+          <div class="att-head">
+            <p class="att-title flex items-center gap-1"><Paperclip :size="13"/> 附件（{{ detail.attachments.length }}）</p>
+            <input ref="fileInput" type="file" multiple hidden @change="onFilesSelected"/>
+            <button type="button" class="att-add" :disabled="busy" @click="pickFiles">
+              <LoaderCircle v-if="attBusy === 'upload'" :size="12" class="animate-spin"/>
+              <Upload v-else :size="12"/>
+              {{ attBusy === 'upload' ? '上传中…' : '添加附件' }}
+            </button>
+          </div>
+          <ul v-if="detail.attachments.length" class="att-list">
+            <li v-for="(att, i) in detail.attachments" :key="att.id ?? `${att.name}-${i}`" class="att-item">
+              <span class="att-name">{{ att.name }}<span v-if="formatSize(att.size)" class="att-size">（{{ formatSize(att.size) }}）</span></span>
+              <button
+                v-if="att.id"
+                type="button"
+                class="att-rm"
+                :disabled="busy"
+                :aria-label="`移除附件 ${att.name}`"
+                @click="onRemoveAttachment(att.id)"
+              >
+                <X :size="12"/>
+              </button>
+            </li>
+          </ul>
+          <p v-else class="att-empty">暂无附件（单个 ≤ 25 MB，附加后立即清理本机临时文件）。</p>
         </div>
         <article class="body">{{ detail.body || '（正文为空）' }}</article>
       </template>
@@ -116,12 +223,12 @@ onBeforeUnmount(() => {
       <p v-if="error" role="alert" class="err">{{ error }}</p>
 
       <footer class="actions">
-        <button type="button" class="ghost" :disabled="loading || sending" @click="loadLatest">刷新草稿</button>
-        <button type="button" class="ghost ml-auto" :disabled="sending" @click="closeConfirm">取消</button>
+        <button type="button" class="ghost" :disabled="busy" @click="loadLatest">刷新草稿</button>
+        <button type="button" class="ghost ml-auto" :disabled="sending || attBusy !== null" @click="closeConfirm">取消</button>
         <button
           type="button"
           class="primary"
-          :disabled="loading || sending || !detail || !detail.to.length"
+          :disabled="busy || !detail || !detail.to.length"
           @click="confirmSend"
         >
           {{ sending ? '发送中…' : '确认发送' }}
@@ -161,8 +268,22 @@ dt { color: var(--muted); flex: none; width: 60px; }
 dd { min-width: 0; overflow-wrap: anywhere; }
 .warn { color: #a23b2b; font-weight: 600; }
 .atts { font-size: 12px; color: var(--muted); margin-bottom: 10px; padding: 8px 10px;
-  border: 1px solid var(--line); border-radius: 8px; }
-.att-title { font-weight: 600; color: var(--accent); margin-bottom: 2px; }
+  border: 1px solid var(--line); border-radius: 8px; background: #fbfdfc; }
+.att-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.att-title { font-weight: 600; color: var(--accent); }
+.att-add { display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border-radius: 7px;
+  border: 1px solid #b9ddd0; background: #eaf6f1; color: var(--accent); font-size: 12px; cursor: pointer; }
+.att-add:disabled { opacity: 0.6; cursor: not-allowed; }
+.att-list { display: flex; flex-direction: column; gap: 5px; margin-top: 7px; }
+.att-item { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 8px; border-radius: 6px; background: #f2f7f5; color: inherit; }
+.att-name { min-width: 0; overflow-wrap: anywhere; }
+.att-size { color: var(--muted); }
+.att-rm { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px;
+  border-radius: 5px; color: var(--muted); flex: none; cursor: pointer; }
+.att-rm:hover { background: #fbeae7; color: #a23b2b; }
+.att-rm:disabled { opacity: 0.5; cursor: not-allowed; }
+.att-empty { margin-top: 5px; font-size: 11px; color: var(--muted); }
 .body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font-size: 14px;
   padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; max-height: 42dvh; overflow: auto; background: #fbfdfc; }
 .err { color: #a23b2b; font-size: 13px; margin-top: 10px; }

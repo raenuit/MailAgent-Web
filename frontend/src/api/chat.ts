@@ -45,7 +45,7 @@ export type EmailDetail = {
   cc: string[]
   date: string
   body: string
-  attachments: { name: string, size?: number | null }[]
+  attachments: { id?: string | null, name: string, size?: number | null }[]
 }
 
 export type DraftRef = {
@@ -68,7 +68,7 @@ export type DraftDetail = {
   cc: string[]
   bcc: string[]
   body: string
-  attachments: { name: string, size?: number | null }[]
+  attachments: { id?: string | null, name: string, size?: number | null }[]
 }
 
 export type Turn = {
@@ -165,6 +165,50 @@ export async function deleteEmail(account_name: string, email_id: string, mailbo
     email_id,
     mailbox,
   }, '删除邮件失败，请稍后重试')
+}
+
+export async function uploadDraftAttachment(
+  account_name: string,
+  email_id: string,
+  expected_revision: string,
+  file: File,
+  signal?: AbortSignal,
+): Promise<DraftDetail> {
+  const form = new FormData()
+  form.append('account_name', account_name)
+  form.append('email_id', email_id)
+  form.append('expected_revision', expected_revision)
+  form.append('file', file, file.name)
+  const response = await fetch('/api/assistant/mcp-draft/attachments', {
+    method: 'POST',
+    headers: { 'X-MailAgent': 'desktop' },
+    signal,
+    body: form,
+  })
+  if (!response.ok) {
+    let message = `上传附件失败（HTTP ${response.status}）`
+    try {
+      const payload = await response.json()
+      if (typeof payload?.detail === 'string' && payload.detail) message = payload.detail
+    } catch {}
+    throw new ChatServiceError(message)
+  }
+  return response.json()
+}
+
+export async function removeDraftAttachment(
+  account_name: string,
+  email_id: string,
+  expected_revision: string,
+  attachment_id: string,
+  signal?: AbortSignal,
+): Promise<DraftDetail> {
+  return postJson<DraftDetail>('/api/assistant/mcp-draft/attachments/remove', {
+    account_name,
+    email_id,
+    expected_revision,
+    attachment_id,
+  }, '移除附件失败，请稍后重试', signal)
 }
 
 export async function getMcpStatus(signal?: AbortSignal): Promise<McpStatus> {
